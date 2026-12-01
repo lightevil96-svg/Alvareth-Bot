@@ -9,6 +9,8 @@
 
 ## Pembaruan terbaru
 
+- 2026-12-01 — `.vo` baru: voiceover multi-karakter via Gemini TTS Interactions API (`gemini-3.8-flash-tts`, fallback lite) + FFmpeg — key di `./data/vo_config.json` (balas pesan bot atau `.vo setkey`, owner-only), input teks langsung/reply teks/reply `.txt`, parser Setting Suara + RUN + Speaker/Style/Text, 1 status + 1 hasil `narasi.wav` (mono 24 kHz, hening 0,4 dtk antar-RUN), lock per chat+pengirim, temp dibersihkan. `test:vo` 18/18, full `npm test` exits 0. Uji live WhatsApp + key asli masih diperlukan.
+
 - 2026-11-27 — `.render` template: paket dengan `requiredPhotos` 6 tapi deskripsi foto kurang tidak lagi ditolak — deskripsi hanya label saat bot meminta foto, jadi yang hilang dipadatkan dengan `Foto #N` default, kelebihan dibuang, entri kosong/terlalu panjang diganti default. `test:htmlrender` 22/22. Setelah `.update`, ulangi `.render` pada ZIP yang sama; bot akan meminta 6 foto.
 
 - 2026-11-27 — `.render` template: Chromium gagal start di panel karena library sistem hilang (exit 127, `libatk-1.0.so.0` tidak ada di container) — bot kini memasang sendiri library yang hilang sebelum render: cek `ldd` + probe `--version`, unduh `.deb` penyedianya dari arsip Debian/Ubuntu (SHA256 dicek), ekstrak `.so`-nya ke `render-browser/libs`, dan jalankan Chromium dengan `LD_LIBRARY_PATH` ke sana; sekali per library, tersimpan di data dir. 7 tes baru (termasuk end-to-end dengan libatk asli + server paket lokal), `test:htmlrender` 21/21. Setelah `.update`, cukup `.render retry` (foto sudah tersimpan).
