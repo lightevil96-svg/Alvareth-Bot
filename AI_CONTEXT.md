@@ -9,6 +9,8 @@
 
 ## Pembaruan terbaru
 
+- 2026-12-01 — `.vo`: Auto-Wait 429 + Checkpoint Resume — 429 per-menit kini ditunggu otomatis (retryDelay/Retry-After + 5 dtk, default 65 dtk, maks 10x/RUN), kuota harian (PerDay) langsung berhenti; jeda antar-request 6 dtk; checkpoint `./temp/vo_<hash>/` berisi `run_XX.wav` sehingga RUN selesai tidak diulang; metadata job terakhir di `./data/vo_last_job.json` + sub-command `.vo lanjut`; notifikasi 429 maks 1x per job; checkpoint hanya dihapus setelah `narasi.wav` terkirim; temp >24 jam dibersihkan otomatis. `test:vo` 30/30, smoke plugin 15/15.
+
 - 2026-12-01 — `.vo`: validasi key dibuat permisif — `.vo setkey` sempat menolak key owner karena hanya menerima 20–256 karakter `[A-Za-z0-9_-]`; kini key apa pun bentuknya diterima (hanya kosong dan >1000 karakter yang ditolak), yang tidak sah baru ketahuan saat generate lewat error API. Balasan ke prompt tetap dibedakan dari chat biasa lewat bentuk (satu token ≥20 karakter), bukan charset. `test:vo` 18/18.
 
 - 2026-12-01 — `.vo`: teks bot diperbaiki — key Google AI Studio format baru diawali AQ (bukan hanya AIza); validasi key memang tidak pernah mengikat prefix, jadi key AQ sudah bisa dipakai, hanya teks instruksi/error/contoh setkey yang menyesatkan. Tes regresi key AQ ditambahkan. `test:vo` 18/18, full `npm test` lolos.

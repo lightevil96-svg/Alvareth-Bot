@@ -1,24 +1,36 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
   GEMINI_TTS_FALLBACK_MODEL,
   GEMINI_TTS_MODEL,
+  VO_MAX_ATTEMPTS_PER_RUN,
+  VO_RATE_LIMIT_DEFAULT_WAIT_MS,
   VoError,
   buildInteractionPayload,
   buildVoGuide,
   buildVoSegments,
+  cleanOldVoTempDirs,
   clearVoApiKey,
+  clearVoLastJob,
+  computeVoScriptHash,
+  countValidVoCheckpointRuns,
   extractInteractionAudio,
   getVoApiKeyStatus,
+  getVoCheckpointDir,
+  getVoRunFilePath,
   isValidGeminiApiKey,
+  isValidVoCheckpointFile,
   loadVoApiKey,
+  loadVoLastJob,
   mergeVoChunks,
+  parseVoRateLimitInfo,
   parseVoScript,
   saveVoApiKey,
+  saveVoLastJob,
   synthesizeVoScript,
   synthesizeVoSegment,
   __voTestOnly
@@ -50,11 +62,14 @@ function okResponse(audioBase64 = wavBase64()) {
   }
 }
 
-function errorResponse(status, message) {
+function errorResponse(status, message, extra = {}) {
+  const body = { error: { code: status, status: 'ERROR', message } }
+  if (extra.details) body.error.details = extra.details
   return {
     ok: false,
     status,
-    text: async () => JSON.stringify({ error: { code: status, status: 'ERROR', message } })
+    headers: extra.headers || undefined,
+    text: async () => JSON.stringify(body)
   }
 }
 
@@ -322,8 +337,12 @@ test('synthesizeVoScript end-to-end (stub Gemini) menghasilkan narasi.wav', asyn
   const output = await readFile(result.outputPath)
   assert.equal(output.toString('ascii', 0, 4), 'RIFF')
   assert.ok(result.outputBytes > 100)
-  const part1 = await stat(path.join(directory, 'part-001.wav'))
-  assert.ok(part1.size > 100)
+  const run1 = await stat(path.join(directory, 'run_01.wav'))
+  assert.ok(run1.size > 100)
+  const run2 = await stat(path.join(directory, 'run_02.wav'))
+  assert.ok(run2.size > 100)
+  assert.equal(result.skippedRunCount, 0)
+  assert.equal(result.resumedFromCheckpoint, false)
 })
 
 test('mergeVoChunks menyisipkan hening 0,4 detik antar potongan', { skip: !FFMPEG_OK }, async (t) => {
@@ -353,6 +372,245 @@ test('panduan .vo memuat format, setkey, dan daftar suara', () => {
   assert.match(guide, /Setting Suara/)
   assert.match(guide, /RUN 1/)
   assert.match(guide, /\.vo setkey/)
+  assert.match(guide, /\.vo lanjut/)
   assert.match(guide, /Kore/)
   assert.match(guide, /Charon/)
+})
+
+// ---------------------------------------------------------------------------
+// Auto-wait 429 + checkpoint/resume (2026-12-01)
+// ---------------------------------------------------------------------------
+
+test('parseVoRateLimitInfo membedakan kuota harian dan per-menit + retryDelay', () => {
+  const perDay = parseVoRateLimitInfo({ error: { message: 'Quota exceeded for metric GenerateRequestsPerDay', details: [{ '@type': 'type.googleapis.com/google.rpc.QuotaFailure', violations: [{ quotaMetric: 'generativelanguage.googleapis.com/generate_requests_per_day' }] }] } })
+  assert.equal(perDay.quotaKind, 'perDay')
+  assert.equal(perDay.retryAfterMs, VO_RATE_LIMIT_DEFAULT_WAIT_MS)
+
+  const perMinute = parseVoRateLimitInfo({ error: { message: 'Quota exceeded for metric GenerateRequestsPerMinute', details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '45s' }] } })
+  assert.equal(perMinute.quotaKind, 'perMinute')
+  assert.equal(perMinute.retryAfterMs, 50000)
+
+  const header = parseVoRateLimitInfo({ error: { message: 'Resource exhausted' } }, { 'retry-after': '30' })
+  assert.equal(header.retryAfterMs, 35000)
+
+  const plain = parseVoRateLimitInfo({ error: { message: 'Quota exceeded' } })
+  assert.equal(plain.quotaKind, 'perMinute')
+  assert.equal(plain.retryAfterMs, VO_RATE_LIMIT_DEFAULT_WAIT_MS)
+
+  const fractional = parseVoRateLimitInfo({ error: { details: [{ retryDelay: '60.5s' }] } })
+  assert.equal(fractional.retryAfterMs, 65500)
+})
+
+test('parseGeminiError 429 kuota harian berhenti seketika (tidak retryable)', () => {
+  const error = parseGeminiError(429, { error: { message: 'Quota exceeded for metric GenerateRequestsPerDay' } })
+  assert.equal(error.code, 'DAILY_QUOTA_EXHAUSTED')
+  assert.equal(error.retryable, false)
+  assert.match(error.userMessage, /harian/)
+})
+
+test('synthesizeVoSegment auto-wait 429 per-menit: retryDelay + 5 dtk lalu berhasil', async () => {
+  const parsed = parseVoScript('Sangkara: Halo.')
+  const [segment] = buildVoSegments(parsed)
+  const waits = []
+  const notified = []
+  const { fetchImpl, calls } = stubFetch(async (count) => {
+    if (count === 1) {
+      return errorResponse(429, 'Quota exceeded for metric GenerateRequestsPerMinute', {
+        details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '20s' }]
+      })
+    }
+    return okResponse()
+  })
+  const audio = await synthesizeVoSegment('AQTestKey1234567890abcdef', segment, {
+    fetchImpl,
+    sleepFn: async (ms) => { waits.push(ms) },
+    onRateLimitWait: async (info) => { notified.push(info) }
+  })
+  assert.equal(calls.length, 2)
+  assert.deepEqual(waits, [25000])
+  assert.equal(notified.length, 1)
+  assert.equal(notified[0].waitMs, 25000)
+  assert.equal(notified[0].attempt, 1)
+  assert.equal(audio.toString('ascii', 0, 4), 'RIFF')
+})
+
+test('synthesizeVoSegment 429 kuota harian: langsung berhenti tanpa retry', async () => {
+  const parsed = parseVoScript('Sangkara: Halo.')
+  const [segment] = buildVoSegments(parsed)
+  const waits = []
+  const { fetchImpl, calls } = stubFetch(async () => errorResponse(429, 'Quota exceeded for metric GenerateRequestsPerDay'))
+  await assert.rejects(
+    () => synthesizeVoSegment('AQTestKey1234567890abcdef', segment, { fetchImpl, sleepFn: async (ms) => { waits.push(ms) } }),
+    error => error instanceof VoError && error.code === 'DAILY_QUOTA_EXHAUSTED'
+  )
+  assert.equal(calls.length, 1)
+  assert.deepEqual(waits, [])
+})
+
+test('synthesizeVoSegment 429 terus-menerus: maks 10 percobaan lalu berhenti', async () => {
+  const parsed = parseVoScript('Sangkara: Halo.')
+  const [segment] = buildVoSegments(parsed)
+  const waits = []
+  const notified = []
+  const { fetchImpl, calls } = stubFetch(async () => errorResponse(429, 'Quota exceeded'))
+  await assert.rejects(
+    () => synthesizeVoSegment('AQTestKey1234567890abcdef', segment, {
+      fetchImpl,
+      sleepFn: async (ms) => { waits.push(ms) },
+      onRateLimitWait: async (info) => { notified.push(info) }
+    }),
+    error => error instanceof VoError && error.code === 'RATE_LIMITED'
+  )
+  assert.equal(calls.length, VO_MAX_ATTEMPTS_PER_RUN)
+  assert.equal(waits.length, VO_MAX_ATTEMPTS_PER_RUN - 1)
+  assert.ok(waits.every(ms => ms === VO_RATE_LIMIT_DEFAULT_WAIT_MS))
+  assert.equal(notified.length, VO_MAX_ATTEMPTS_PER_RUN - 1)
+})
+
+test('synthesizeVoSegment memakai header Retry-After bila tidak ada retryDelay', async () => {
+  const parsed = parseVoScript('Sangkara: Halo.')
+  const [segment] = buildVoSegments(parsed)
+  const waits = []
+  const { fetchImpl, calls } = stubFetch(async (count) => {
+    if (count === 1) {
+      return errorResponse(429, 'Resource exhausted', { headers: { get: (name) => (String(name).toLowerCase() === 'retry-after' ? '30' : null) } })
+    }
+    return okResponse()
+  })
+  await synthesizeVoSegment('AQTestKey1234567890abcdef', segment, { fetchImpl, sleepFn: async (ms) => { waits.push(ms) } })
+  assert.equal(calls.length, 2)
+  assert.deepEqual(waits, [35000])
+})
+
+test('computeVoScriptHash deterministik dan berbeda untuk naskah berbeda', () => {
+  const a = computeVoScriptHash(SCRIPT)
+  assert.equal(a, computeVoScriptHash(SCRIPT))
+  assert.match(a, /^[0-9a-f]{16}$/)
+  assert.notEqual(a, computeVoScriptHash(SCRIPT + 'x'))
+  assert.equal(getVoCheckpointDir(SCRIPT).endsWith('vo_' + a), true)
+})
+
+test('synthesizeVoScript melewati RUN yang sudah ada di checkpoint', async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'alvareth-vo-resume-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  // Seed run_01.wav valid (>1 KB, RIFF) — RUN 1 tidak boleh di-generate ulang.
+  const seed = Buffer.from(wavBase64(0.2), 'base64')
+  assert.ok(seed.length > 1024)
+  await writeFile(path.join(directory, 'run_01.wav'), seed)
+  const { fetchImpl, calls } = stubFetch(async () => okResponse(wavBase64(0.2)))
+  const result = await synthesizeVoScript({
+    apiKey: 'AQTestKey1234567890abcdef',
+    scriptText: SCRIPT,
+    directory,
+    fetchImpl,
+    sleepFn: async () => {}
+  })
+  assert.equal(result.runCount, 2)
+  assert.equal(result.skippedRunCount, 1)
+  assert.equal(result.resumedFromCheckpoint, true)
+  assert.equal(calls.length, 1) // hanya RUN 2
+  assert.deepEqual(await readFile(path.join(directory, 'run_01.wav')), seed)
+  assert.ok((await stat(path.join(directory, 'run_02.wav'))).size > 1024)
+  assert.ok((await stat(result.outputPath)).size > 100)
+  assert.equal(await isValidVoCheckpointFile(getVoRunFilePath(directory, 0)), true)
+  assert.equal(await countValidVoCheckpointRuns(directory, 2), 2)
+})
+
+test('synthesizeVoScript mengabaikan checkpoint rusak dan generate ulang', async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'alvareth-vo-badckpt-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  await writeFile(path.join(directory, 'run_01.wav'), Buffer.alloc(100)) // <1 KB
+  const { fetchImpl, calls } = stubFetch(async () => okResponse(wavBase64(0.2)))
+  const result = await synthesizeVoScript({
+    apiKey: 'AQTestKey1234567890abcdef',
+    scriptText: SCRIPT,
+    directory,
+    fetchImpl,
+    sleepFn: async () => {}
+  })
+  assert.equal(result.skippedRunCount, 0)
+  assert.equal(calls.length, 2)
+  assert.ok((await stat(path.join(directory, 'run_01.wav'))).size > 1024)
+  assert.equal(await isValidVoCheckpointFile(getVoRunFilePath(directory, 0)), true)
+})
+
+test('synthesizeVoScript memberi notifikasi auto-wait 429 hanya sekali per job', async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'alvareth-vo-notify-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const notified = []
+  const waits = []
+  const attempts = { run1: 0, run2: 0 }
+  const { fetchImpl, calls } = stubFetch(async (_count, options) => {
+    const text = JSON.stringify(options.body)
+    if (text.includes('Halo')) {
+      attempts.run1++
+      if (attempts.run1 <= 2) return errorResponse(429, 'Quota exceeded')
+      return okResponse(wavBase64(0.2))
+    }
+    attempts.run2++
+    if (attempts.run2 <= 1) return errorResponse(429, 'Quota exceeded')
+    return okResponse(wavBase64(0.2))
+  })
+  const result = await synthesizeVoScript({
+    apiKey: 'AQTestKey1234567890abcdef',
+    scriptText: SCRIPT,
+    directory,
+    fetchImpl,
+    sleepFn: async (ms) => { waits.push(ms) },
+    onRateLimitWait: async (info) => { notified.push(info) }
+  })
+  assert.equal(result.runCount, 2)
+  assert.equal(notified.length, 1)
+  assert.equal(notified[0].runIndex, 0)
+  assert.equal(notified[0].totalRuns, 2)
+  assert.equal(notified[0].waitMs, VO_RATE_LIMIT_DEFAULT_WAIT_MS)
+  // 3x tunggu 429 (2x RUN 1 + 1x RUN 2) + 1x jeda antar-request 6 dtk.
+  assert.equal(waits.filter(ms => ms === VO_RATE_LIMIT_DEFAULT_WAIT_MS).length, 3)
+  assert.equal(waits.filter(ms => ms === 6000).length, 1)
+  assert.equal(calls.length, 5)
+})
+
+test('metadata job terakhir: simpan, baca, hapus (vo_last_job.json)', async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'alvareth-vo-lastjob-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  process.env.ALVARETH_VO_LAST_JOB_PATH = path.join(directory, 'vo_last_job.json')
+  t.after(() => { delete process.env.ALVARETH_VO_LAST_JOB_PATH })
+
+  assert.equal(await loadVoLastJob(), null)
+  const saved = await saveVoLastJob({
+    scriptHash: computeVoScriptHash(SCRIPT),
+    directory: path.join(directory, 'vo_abc'),
+    totalRuns: 2,
+    chatId: '628123@s.whatsapp.net',
+    scriptText: SCRIPT
+  })
+  assert.equal(saved.totalRuns, 2)
+  assert.equal(saved.chatId, '628123@s.whatsapp.net')
+  const loaded = await loadVoLastJob()
+  assert.equal(loaded.scriptText, SCRIPT)
+  assert.equal(loaded.directory, path.join(directory, 'vo_abc'))
+  assert.ok(Number.isFinite(loaded.updatedAt))
+  const info = await stat(path.join(directory, 'vo_last_job.json'))
+  assert.equal(info.mode & 0o777, 0o600)
+  await clearVoLastJob()
+  assert.equal(await loadVoLastJob(), null)
+})
+
+test('cleanOldVoTempDirs menghapus folder temp .vo lebih tua dari 24 jam saja', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'alvareth-vo-clean-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const oldDir = path.join(root, 'vo_' + 'a'.repeat(16))
+  const freshDir = path.join(root, 'vo_' + 'b'.repeat(16))
+  const otherDir = path.join(root, 'bukan-vo')
+  await mkdir(oldDir, { recursive: true })
+  await mkdir(freshDir, { recursive: true })
+  await mkdir(otherDir, { recursive: true })
+  await writeFile(path.join(oldDir, 'run_01.wav'), Buffer.alloc(10))
+  const oldTime = new Date(Date.now() - 25 * 60 * 60 * 1000)
+  await utimes(oldDir, oldTime, oldTime)
+  const removed = await cleanOldVoTempDirs(root)
+  assert.deepEqual(removed, ['vo_' + 'a'.repeat(16)])
+  assert.equal(await stat(oldDir).then(() => true, () => false), false)
+  assert.equal(await stat(freshDir).then(() => true, () => false), true)
+  assert.equal(await stat(otherDir).then(() => true, () => false), true)
 })

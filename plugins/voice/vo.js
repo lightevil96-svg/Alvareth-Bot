@@ -4,6 +4,7 @@
 //   .vo <naskah> | reply teks + .vo | reply file .txt + .vo
 //     -> 1 pesan status -> narasi.wav (dokumen) atau 1 pesan error.
 //   .vo setkey <API_KEY> / .vo delkey — khusus owner.
+//   .vo lanjut — lanjutkan render yang sempat tertunda (checkpoint).
 //   Bila key belum ada, bot membalas 1 pesan instruksi; owner membalas
 //   pesan itu dengan API key-nya (handler.all di bawah) atau memakai
 //   .vo setkey. Key disimpan di ./data/vo_config.json (lib/vo.js).
@@ -12,20 +13,32 @@
 // 1 pesan akhir (hasil/error). Tidak ada pesan di dalam loop generate;
 // kegagalan di tengah antrean menghentikan semuanya dan hanya mengirim
 // 1 pesan error. Lock per chat+pengirim mencegah .vo ganda bersamaan.
+// Pengecualian: saat kena 429 per-menit, bot boleh mengirim MAKSIMAL
+// 1 pesan pemberitahuan auto-wait (pertama kali saja); tunggu dan
+// lanjut antar-RUN setelahnya berjalan diam di background.
+//
+// Checkpoint: hasil tiap RUN disimpan di ./temp/vo_<hash_naskah>/ sebagai
+// run_XX.wav; .vo yang sama (atau .vo lanjut) melewati RUN yang sudah
+// selesai. Folder checkpoint hanya dihapus setelah narasi.wav berhasil
+// terkirim; folder temp lebih tua dari 24 jam dibersihkan otomatis.
 
-import { existsSync } from 'node:fs'
-import { mkdir, readFile, rm } from 'node:fs/promises'
-import path from 'node:path'
+import { readFile, rm } from 'node:fs/promises'
 import {
   buildVoGuide,
   buildVoSegments,
+  cleanOldVoTempDirs,
   clearVoApiKey,
+  clearVoLastJob,
+  computeVoScriptHash,
+  countValidVoCheckpointRuns,
   getVoApiKeyStatus,
-  getVoTempRoot,
+  getVoCheckpointDir,
   isValidGeminiApiKey,
   loadVoApiKey,
+  loadVoLastJob,
   parseVoScript,
   saveVoApiKey,
+  saveVoLastJob,
   synthesizeVoScript,
   VoError
 } from '../../lib/vo.js'
@@ -169,17 +182,99 @@ async function getQuotedScript(m, conn) {
   return downloadOwnTxtDocument(m, conn)
 }
 
-async function makeWorkDir() {
-  const root = getVoTempRoot()
-  await mkdir(root, { recursive: true })
-  let directory = path.join(root, 'vo_' + Date.now())
-  let suffix = 0
-  while (existsSync(directory)) {
-    suffix++
-    directory = path.join(root, 'vo_' + Date.now() + '-' + suffix)
+async function promptForApiKey(m) {
+  let sent = null
+  try { sent = await m.reply(KEY_PROMPT_TEXT) } catch {}
+  keyPrompts.set(promptKey(m), {
+    triggerMessageId: String(sent?.key?.id || sent?.id || ''),
+    expires: Date.now() + KEY_PROMPT_TTL_MS
+  })
+}
+
+// Satu alur generate lengkap, dipakai .vo <naskah> maupun .vo lanjut:
+// parse -> lock -> status -> synthesize (checkpoint + auto-wait 429) ->
+// kirim narasi.wav -> hapus checkpoint. Gagal di tengah: checkpoint dan
+// metadata job terakhir dibiarkan supaya bisa dilanjutkan.
+async function runVoJob(m, conn, { apiKey, scriptText, usedPrefix = '.' }) {
+  let parsed
+  let segments
+  try {
+    parsed = parseVoScript(scriptText)
+    segments = buildVoSegments(parsed)
+  } catch (error) {
+    try { await m.reply('❌ ' + (error instanceof VoError ? error.userMessage : 'Format naskah tidak terbaca.')) } catch {}
+    return
   }
-  await mkdir(directory, { recursive: true })
-  return directory
+  const checkpointDir = getVoCheckpointDir(scriptText)
+
+  const key = jobKey(m)
+  if (activeJobs.has(key)) {
+    try { await m.reply('⏳ Proses .vo sebelumnya masih berjalan. Tunggu sampai selesai, lalu coba lagi.') } catch {}
+    return
+  }
+  activeJobs.set(key, Date.now())
+  let rateLimitNotified = false
+  try {
+    // Bersihkan folder temp .vo yang lebih tua dari 24 jam (best-effort).
+    cleanOldVoTempDirs().catch(() => {})
+    const doneRuns = await countValidVoCheckpointRuns(checkpointDir, parsed.runs.length)
+    // Simpan metadata job terakhir supaya bisa .vo lanjut kapan saja.
+    await saveVoLastJob({
+      scriptHash: computeVoScriptHash(scriptText),
+      directory: checkpointDir,
+      totalRuns: parsed.runs.length,
+      chatId: String(m.chat || ''),
+      scriptText
+    }).catch(() => {})
+
+    // 1 pesan status (satu-satunya pesan sebelum hasil akhir — kecuali
+    // 1 pemberitahuan auto-wait 429 bila terkena rate limit).
+    const resumeNote = doneRuns > 0
+      ? ' (' + doneRuns + '/' + parsed.runs.length + ' RUN sudah selesai, dilanjutkan dari checkpoint)'
+      : ''
+    await m.reply('🎙️ Memproses ' + segments.length + ' bagian suara (' + parsed.runs.length + ' RUN)' + resumeNote + ', mohon tunggu...')
+
+    const result = await synthesizeVoScript({
+      apiKey,
+      scriptText,
+      directory: checkpointDir,
+      onRateLimitWait: async (info) => {
+        if (rateLimitNotified) return
+        rateLimitNotified = true
+        const seconds = Math.max(1, Math.round((info.waitMs || 65000) / 1000))
+        try {
+          await m.reply('⏳ Kena batas permintaan per menit (429) di RUN ' + (info.runIndex + 1) + '/' + info.totalRuns + '. Bot otomatis menunggu ~' + seconds + ' detik dan akan lanjut render otomatis sampai selesai...')
+        } catch {}
+      }
+    })
+    const audio = await readFile(result.outputPath)
+
+    // 1 pesan akhir: hasil sebagai dokumen agar tidak terkompresi.
+    await conn.sendMessage(m.chat, {
+      document: audio,
+      mimetype: 'audio/wav',
+      fileName: 'narasi.wav',
+      caption: '✅ Selesai: ' + result.segmentCount + ' bagian suara, ' + result.runCount + ' RUN, ' +
+        result.turnCount + ' giliran bicara — narasi.wav (' + formatBytes(result.outputBytes) + ', mono 24 kHz)' +
+        (result.skippedRunCount ? ' (termasuk ' + result.skippedRunCount + ' RUN dari checkpoint)' : '')
+    }, { quoted: m })
+    if (result.warnings?.length) {
+      console.log('[VO] Peringatan:', result.warnings.join(' | '))
+    }
+    // Sukses: hapus checkpoint + metadata job terakhir.
+    await rm(checkpointDir, { recursive: true, force: true }).catch(() => {})
+    await clearVoLastJob().catch(() => {})
+  } catch (error) {
+    // Satu-satunya pesan error: antrean sudah dihentikan di lib/vo.js.
+    // Checkpoint dibiarkan supaya render bisa dilanjutkan (.vo lanjut).
+    console.error('[VO] Gagal:', error?.code || error?.name || 'vo-error', error?.message || error)
+    const message = error instanceof VoError
+      ? error.userMessage
+      : 'Gagal membuat voiceover. ' + String(error?.message || 'Coba lagi nanti.').slice(0, 200)
+    try { await m.reply('❌ ' + message) } catch {}
+  } finally {
+    activeJobs.delete(key)
+  }
 }
 
 const handler = async (m, { conn, text, usedPrefix = '.', isOwner, isROwner }) => {
@@ -227,12 +322,17 @@ const handler = async (m, { conn, text, usedPrefix = '.', isOwner, isROwner }) =
   // --- API key belum ada: 1 pesan instruksi + state menunggu balasan ----
   const apiKey = await loadVoApiKey()
   if (!apiKey) {
-    let sent = null
-    try { sent = await m.reply(KEY_PROMPT_TEXT) } catch {}
-    keyPrompts.set(promptKey(m), {
-      triggerMessageId: String(sent?.key?.id || sent?.id || ''),
-      expires: Date.now() + KEY_PROMPT_TTL_MS
-    })
+    await promptForApiKey(m)
+    return
+  }
+
+  // --- Sub-command: lanjutkan render yang sempat tertunda ---------------
+  if (sub === 'lanjut' || sub === 'resume' || sub === 'continue') {
+    const job = await loadVoLastJob().catch(() => null)
+    if (!job || !job.scriptText || String(job.chatId || '') !== String(m.chat || '')) {
+      return m.reply('ℹ️ Tidak ada render .vo yang tertunda di chat ini. Kirim naskah dengan ' + usedPrefix + 'vo untuk memulai render baru.')
+    }
+    await runVoJob(m, conn, { apiKey, scriptText: job.scriptText, usedPrefix })
     return
   }
 
@@ -247,54 +347,7 @@ const handler = async (m, { conn, text, usedPrefix = '.', isOwner, isROwner }) =
   }
   if (!script.trim()) return m.reply(buildVoGuide(usedPrefix))
 
-  // Parse dulu (tanpa menyentuh API): format salah -> 1 pesan error saja.
-  let parsed
-  let segments
-  try {
-    parsed = parseVoScript(script)
-    segments = buildVoSegments(parsed)
-  } catch (error) {
-    return m.reply('❌ ' + (error instanceof VoError ? error.userMessage : 'Format naskah tidak terbaca.'))
-  }
-
-  // --- Job lock per chat+pengirim -----------------------------------------
-  const key = jobKey(m)
-  if (activeJobs.has(key)) {
-    return m.reply('⏳ Proses .vo sebelumnya masih berjalan. Tunggu sampai selesai, lalu coba lagi.')
-  }
-  activeJobs.set(key, Date.now())
-  const workDir = await makeWorkDir()
-  try {
-    // 1 pesan status (satu-satunya pesan sebelum hasil akhir).
-    await m.reply('🎙️ Memproses ' + segments.length + ' bagian suara (' + parsed.runs.length + ' RUN), mohon tunggu...')
-
-    const result = await synthesizeVoScript({
-      apiKey, scriptText: script, directory: workDir
-    })
-    const audio = await readFile(result.outputPath)
-
-    // 1 pesan akhir: hasil sebagai dokumen agar tidak terkompresi.
-    await conn.sendMessage(m.chat, {
-      document: audio,
-      mimetype: 'audio/wav',
-      fileName: 'narasi.wav',
-      caption: '✅ Selesai: ' + result.segmentCount + ' bagian suara, ' + result.runCount + ' RUN, ' +
-        result.turnCount + ' giliran bicara — narasi.wav (' + formatBytes(result.outputBytes) + ', mono 24 kHz)'
-    }, { quoted: m })
-    if (result.warnings?.length) {
-      console.log('[VO] Peringatan:', result.warnings.join(' | '))
-    }
-  } catch (error) {
-    // Satu-satunya pesan error: antrean sudah dihentikan di lib/vo.js.
-    console.error('[VO] Gagal:', error?.code || error?.name || 'vo-error', error?.message || error)
-    const message = error instanceof VoError
-      ? error.userMessage
-      : 'Gagal membuat voiceover. ' + String(error?.message || 'Coba lagi nanti.').slice(0, 200)
-    try { await m.reply('❌ ' + message) } catch {}
-  } finally {
-    activeJobs.delete(key)
-    await rm(workDir, { recursive: true, force: true }).catch(() => {})
-  }
+  await runVoJob(m, conn, { apiKey, scriptText: script, usedPrefix })
 }
 
 // Balasan API key: owner membalas pesan instruksi bot dengan key-nya.
@@ -340,7 +393,7 @@ handler.all = async function (m, context = {}) {
   try { await m.reply('✅ API key Google AI Studio berhasil disimpan dan siap digunakan dengan .vo.\nHapus pesan yang berisi API key dari riwayat WhatsApp.') } catch {}
 }
 
-handler.help = ['vo <naskah>', 'vo setkey <key>', 'vo delkey', 'vo suara']
+handler.help = ['vo <naskah>', 'vo lanjut', 'vo setkey <key>', 'vo delkey', 'vo suara']
 handler.tags = ['voice']
 handler.command = /^vo$/i
 handler.limit = true

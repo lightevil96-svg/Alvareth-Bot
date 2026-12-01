@@ -39,5 +39,7 @@ __pycache__/
 # API key .vo (Google AI Studio) — never commit.
 data/vo_config.json
 data/.vo_config-*.tmp
+data/vo_last_job.json
+data/.vo_last_job-*.tmp
 # Folder kerja sementara .vo (./temp/vo_<timestamp>/).
 temp/vo_*/
