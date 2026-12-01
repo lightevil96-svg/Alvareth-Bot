@@ -50,7 +50,7 @@ const activeJobs = global.__alvarethVoJobs ||
 const KEY_PROMPT_TEXT = [
   '🔑 *API KEY GOOGLE AI STUDIO BELUM DIATUR*',
   '',
-  'Balas pesan ini dengan API key Google AI Studio kamu (biasanya diawali AIza...),',
+  'Balas pesan ini dengan API key Google AI Studio kamu (biasanya diawali AIza atau AQ...),',
   'atau ketik:',
   '.vo setkey <API_KEY>',
   '',
@@ -191,7 +191,7 @@ const handler = async (m, { conn, text, usedPrefix = '.', isOwner, isROwner }) =
   if (sub === 'setkey') {
     if (!isOwner && !isROwner) return m.reply('🔑 Pengaturan API key .vo hanya untuk owner.')
     const candidate = rest.join('').trim()
-    if (!candidate) return m.reply('Contoh: ' + usedPrefix + 'vo setkey AIza...')
+    if (!candidate) return m.reply('Contoh: ' + usedPrefix + 'vo setkey <API_KEY>')
     try {
       await saveVoApiKey(candidate)
       keyPrompts.delete(promptKey(m))
@@ -322,7 +322,7 @@ handler.all = async function (m, context = {}) {
     // Bukan key tapi teks biasa yang me-reply prompt: abaikan supaya
     // prompt tetap hidup; hanya protes bila bentuknya mirip key.
     if (submitted.length >= 20 && /^[A-Za-z0-9_-]+$/.test(submitted)) {
-      try { await m.reply('❌ Format API key tidak valid. Pastikan kamu menyalin API key Google AI Studio secara utuh tanpa spasi (biasanya diawali AIza).') } catch {}
+      try { await m.reply('❌ Format API key tidak valid. Pastikan kamu menyalin API key Google AI Studio secara utuh tanpa spasi (biasanya diawali AIza atau AQ).') } catch {}
     }
     return
   }

@@ -14,6 +14,7 @@ import {
   clearVoApiKey,
   extractInteractionAudio,
   getVoApiKeyStatus,
+  isValidGeminiApiKey,
   loadVoApiKey,
   mergeVoChunks,
   parseVoScript,
@@ -266,6 +267,15 @@ test('config API key: simpan, baca, status, hapus; format salah ditolak', async 
 
   await assert.rejects(() => saveVoApiKey('pendek'), /tidak valid/)
   await assert.rejects(() => saveVoApiKey('AIza key dengan spasi'), /tidak valid/)
+
+  // Key Google AI Studio format baru diawali AQ (bukan AIza) — validasi
+  // tidak pernah mengikat prefix, tapi teks bot sempat hanya menyebut AIza.
+  assert.equal(isValidGeminiApiKey('AQTestKey1234567890abcdef'), true)
+  assert.equal(isValidGeminiApiKey('AIzaTestKey1234567890'), true)
+  assert.equal(isValidGeminiApiKey('AQ key dengan spasi'), false)
+  const savedAq = await saveVoApiKey('AQTestKey1234567890abcdef')
+  assert.equal(savedAq.saved, true)
+  assert.equal(await loadVoApiKey(), 'AQTestKey1234567890abcdef')
 
   const saved = await saveVoApiKey('AIzaTestKey1234567890')
   assert.equal(saved.saved, true)

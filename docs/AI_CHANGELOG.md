@@ -1,3 +1,12 @@
+## 2026-12-01 — `.vo`: teks bot menyebut prefix key lama AIza, padahal key baru Google AI Studio diawali AQ
+
+- **Request (owner, 2026-12-01):** "Kok apikey nya AIza sih kan sekarang udah AQ" — key Google AI Studio format baru diawali `AQ`, bukan `AIza` lagi.
+- **Root cause:** validasi `isValidGeminiApiKey` di `lib/vo.js` sebenarnya tidak pernah mengikat prefix (hanya panjang 20–256 + karakter `[A-Za-z0-9_-]`), jadi key `AQ...` sudah lolos dan bisa dipakai. Yang salah hanya teks yang ditampilkan bot: pesan instruksi key, pesan error format key (2 tempat), dan contoh `.vo setkey AIza...` masih menyebut AIza saja — menyesatkan owner yang memegang key baru.
+- **Change:** keempat teks diubah jadi "biasanya diawali AIza atau AQ"; contoh setkey jadi netral `.vo setkey <API_KEY>`. Tidak ada perubahan logika validasi (sengaja tetap tanpa prefix agar format key berikutnya tidak mematahkan bot lagi).
+- **Files:** `lib/vo.js`, `plugins/voice/vo.js`, `tests/vo.test.js`, `AI_CONTEXT.md`, `docs/AI_CHANGELOG.md`.
+- **Verification:** tes regresi baru di `tests/vo.test.js` — `isValidGeminiApiKey('AQTestKey1234567890abcdef')` true, simpan + baca ulang key AQ berhasil; `npm run test:vo` 18/18 (satu tes config diperluas, jumlah tes tetap 18). Full `npm test` lolos (EXIT=0, 2026-12-01).
+- **Limitations / unverified:** uji live dengan key AQ asli di WhatsApp masih belum dilakukan — setelah `.update`, atur key AQ lalu coba naskah pendek.
+
 ## 2026-12-01 — `.vo`: voiceover multi-karakter via Gemini TTS + FFmpeg
 
 - **Request (owner, 2026-12-01):** plugin command `.vo` baru — naskah dialog multi-karakter + setting suara menjadi satu file `narasi.wav` utuh via API Google AI Studio (Gemini TTS) dan `ffmpeg`. API key disimpan persisten di `./data/vo_config.json`, bisa diisi dengan membalas pesan instruksi bot atau `.vo setkey <API_KEY>` (`.vo delkey` untuk menghapus). Input: teks langsung, reply pesan teks, atau reply file `.txt`. Proses berurutan per RUN dengan jeda 3–5 detik, potongan disimpan di `./temp/vo_<timestamp>/`, digabung FFmpeg dengan hening 0,4 detik antar-RUN, hasil dikirim sebagai dokumen `narasi.wav` (mono, PCM 16-bit, 24 kHz), folder sementara dihapus setelah kirim maupun saat error. Aturan anti-spam: lock per chat+pengirim, maks 1 pesan status + 1 pesan akhir, kegagalan menghentikan antrean seketika dengan hanya 1 pesan error.
