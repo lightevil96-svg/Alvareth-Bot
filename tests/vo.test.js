@@ -265,17 +265,28 @@ test('config API key: simpan, baca, status, hapus; format salah ditolak', async 
   assert.equal(await loadVoApiKey(), '')
   assert.deepEqual(await getVoApiKeyStatus(), { configured: false, updatedAt: null })
 
-  await assert.rejects(() => saveVoApiKey('pendek'), /tidak valid/)
-  await assert.rejects(() => saveVoApiKey('AIza key dengan spasi'), /tidak valid/)
-
-  // Key Google AI Studio format baru diawali AQ (bukan AIza) — validasi
-  // tidak pernah mengikat prefix, tapi teks bot sempat hanya menyebut AIza.
+  // Validasi key dibuat permisif (2026-12-01): key apa pun bentuknya
+  // diterima — hanya kosong dan >1000 karakter yang ditolak. Format
+  // lama (AIza) dan baru (AQ) sama-sama lolos, begitu juga karakter
+  // di luar [A-Za-z0-9_-] seperti + / = .
+  await assert.rejects(() => saveVoApiKey(''), /kosong/)
+  await assert.rejects(() => saveVoApiKey('   '), /kosong/)
+  await assert.rejects(() => saveVoApiKey('x'.repeat(1001)), /terlalu panjang/)
+  assert.equal(isValidGeminiApiKey(''), false)
+  assert.equal(isValidGeminiApiKey('x'.repeat(1001)), false)
   assert.equal(isValidGeminiApiKey('AQTestKey1234567890abcdef'), true)
   assert.equal(isValidGeminiApiKey('AIzaTestKey1234567890'), true)
-  assert.equal(isValidGeminiApiKey('AQ key dengan spasi'), false)
+  assert.equal(isValidGeminiApiKey('AQ key dengan spasi'), true)
+  assert.equal(isValidGeminiApiKey('AQxx+yy/zz==..__--'), true)
+  assert.equal(isValidGeminiApiKey('pendek'), true)
+
   const savedAq = await saveVoApiKey('AQTestKey1234567890abcdef')
   assert.equal(savedAq.saved, true)
   assert.equal(await loadVoApiKey(), 'AQTestKey1234567890abcdef')
+
+  // Key dengan karakter khusus tetap tersimpan utuh.
+  await saveVoApiKey('AQxx+yy/zz==..__--')
+  assert.equal(await loadVoApiKey(), 'AQxx+yy/zz==..__--')
 
   const saved = await saveVoApiKey('AIzaTestKey1234567890')
   assert.equal(saved.saved, true)

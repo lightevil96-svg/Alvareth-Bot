@@ -1,3 +1,12 @@
+## 2026-12-01 — `.vo setkey` menolak key owner: validasi key terlalu ketat
+
+- **Request (owner, 2026-12-01):** owner sudah memasukkan key lewat `.vo setkey <key>` tapi bot membalas "API key tidak valid". Minta fitur menerima key apa pun bentuknya, jangan ribet.
+- **Root cause:** `isValidGeminiApiKey` di `lib/vo.js` hanya menerima panjang 20–256 + karakter `[A-Za-z0-9_-]`. Key Google format baru (AQ) — atau key yang mengandung karakter lain seperti `+`/`/`/`=`/`.` — ditolak mentah-mentah sebelum sempat dicoba ke API. Padahal satu-satunya validator yang benar adalah API itu sendiri.
+- **Change:** validasi dibuat permisif — key apa pun bentuknya diterima, hanya yang kosong dan yang >1000 karakter yang ditolak (`isValidGeminiApiKey`: panjang 1–1000 setelah trim, tanpa batasan charset/prefix). Pesan error `saveVoApiKey` diubah jadi "tidak boleh kosong" / "terlalu panjang". `handler.all` (balas prompt dengan key) tetap membedakan key dari chat biasa, tapi hanya lewat bentuknya: satu token tanpa spasi dan ≥20 karakter — bukan lewat charset — jadi key AQ/karakter khusus tetap tersimpan. Key yang tidak sah baru ketahuan saat generate, lewat error `INVALID_API_KEY` yang sudah ada (1 pesan jelas).
+- **Files:** `lib/vo.js`, `plugins/voice/vo.js`, `tests/vo.test.js`, `AI_CONTEXT.md`, `docs/AI_CHANGELOG.md`.
+- **Verification:** `npm run test:vo` 18/18 — tes config diperbarui: kosong/spasi saja dan 1001 karakter ditolak; key AQ, AIza, karakter `+`/`/`/`=`/`.`, spasi, dan kata pendek semuanya diterima dan tersimpan utuh. (Tes penuh tidak dijalankan ulang untuk perubahan kecil ini — perubahan hanya di fungsi validasi + pesan + tes `test:vo`.)
+- **Limitations / unverified:** uji live dengan key AQ asli owner di WhatsApp masih belum dilakukan — setelah `.update`, ulangi `.vo setkey <key>` lalu coba naskah pendek. Bila key ternyata tetap ditolak API, bot membalas 1 pesan error "API key ditolak" (bukan "tidak valid" lagi).
+
 ## 2026-12-01 — `.vo`: teks bot menyebut prefix key lama AIza, padahal key baru Google AI Studio diawali AQ
 
 - **Request (owner, 2026-12-01):** "Kok apikey nya AIza sih kan sekarang udah AQ" — key Google AI Studio format baru diawali `AQ`, bukan `AIza` lagi.

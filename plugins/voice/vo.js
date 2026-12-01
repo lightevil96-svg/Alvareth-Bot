@@ -318,12 +318,13 @@ handler.all = async function (m, context = {}) {
     try { await m.reply('⏰ Sesi input API key .vo sudah kedaluwarsa. Ketik .vo lalu balas pesan bot dengan API key yang baru.') } catch {}
     return
   }
+  // Balasan ke prompt hanya dianggap key bila satu token tanpa spasi dan
+  // cukup panjang (key Google ~39 karakter). Kata pendek / kalimat biasa
+  // diabaikan supaya prompt tetap hidup. Key apa pun bentuknya diterima —
+  // yang tidak sah baru ketahuan saat generate (API yang menolak).
+  if (/\s/.test(submitted) || submitted.length < 20) return
   if (!isValidGeminiApiKey(submitted)) {
-    // Bukan key tapi teks biasa yang me-reply prompt: abaikan supaya
-    // prompt tetap hidup; hanya protes bila bentuknya mirip key.
-    if (submitted.length >= 20 && /^[A-Za-z0-9_-]+$/.test(submitted)) {
-      try { await m.reply('❌ Format API key tidak valid. Pastikan kamu menyalin API key Google AI Studio secara utuh tanpa spasi (biasanya diawali AIza atau AQ).') } catch {}
-    }
+    try { await m.reply('❌ API key terlalu panjang (maks 1000 karakter). Pastikan kamu menyalin API key Google AI Studio secara utuh.') } catch {}
     return
   }
   keyPrompts.delete(promptKey(m))
