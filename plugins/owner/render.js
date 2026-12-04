@@ -769,6 +769,12 @@ const handler = async (m, { conn, text }) => {
       const manifest = session.manifest || {}
       const received = Array.isArray(session.photos) ? session.photos.length : 0
       const needed = Number(manifest.requiredPhotos || 0)
+      if (needed === 0) {
+        // Sesi 0 foto yang dibuat sebelum perbaikan auto-render: fotonya
+        // sudah lengkap (0/0) tapi render belum pernah dimulai.
+        return safeReply(m, '🎬 Template ' + String(manifest.title || 'HTML') +
+          ' tidak membutuhkan foto dan siap dirender. Ketik *.render retry* untuk memulai render, atau *.render cancel* untuk membatalkan.')
+      }
       if (received < needed) {
         const missing = (manifest.photoDescriptions || []).slice(received)
           .map((description, index) => (received + index + 1) + '. ' + description)
@@ -1015,7 +1021,7 @@ const handler = async (m, { conn, text }) => {
   }
 
   if (!mediaInfo || !isVideo) {
-    return safeReply(m, 'Kirim video ke chat ini, lalu reply video tersebut dengan *.render*. Setelah itu bot akan meminta paket render *.zip*.\n\nAtau kirim paket template *.zip* (manifest.json + render.html), lalu reply ZIP tersebut dengan *.render* — bot akan meminta foto yang dibutuhkan, lalu merender MP4 setelah semua foto diterima.')
+    return safeReply(m, 'Kirim video ke chat ini, lalu reply video tersebut dengan *.render*. Setelah itu bot akan meminta paket render *.zip*.\n\nAtau kirim paket template *.zip* (manifest.json + render.html), lalu reply ZIP tersebut dengan *.render* — template yang butuh foto akan diminta fotonya dulu lalu dirender setelah semua foto diterima; template yang tidak butuh foto (0 foto) langsung dirender.')
   }
 
   const declaredSize = toSafeNumber(mediaInfo.media?.fileLength)
@@ -1394,6 +1400,22 @@ async function collectTemplatePhoto(m, key, session) {
   const manifest = session.manifest || {}
   const needed = Number(manifest.requiredPhotos || 0)
   const received = Array.isArray(session.photos) ? session.photos.length : 0
+  if (needed === 0) {
+    // Pengaman untuk sesi 0 foto yang dibuat sebelum perbaikan auto-render:
+    // foto yang masuk bukan kebutuhan template, jadi jangan diam saja —
+    // mulai rendernya sekarang.
+    const conn = m.conn || this
+    session.processing = true
+    session.processingStartedAt = Date.now()
+    session.cancelRequested = false
+    session.abortController = new AbortController()
+    await safeReact(m, '🎬')
+    await safeReply(m, '🎬 Template ' + String(manifest.title || 'HTML') + ' tidak membutuhkan foto, jadi langsung dirender.')
+    void processTemplateRenderJob({ conn, m, key, session }).catch(error => {
+      console.error('[RENDER] Render template 0 foto gagal:', error?.stack || error)
+    })
+    return
+  }
   if (received >= needed) return
 
   const conn = m.conn || this
@@ -1519,7 +1541,7 @@ async function startTemplateRenderSession({ m, conn, key, mediaInfo, quotedFileN
 
     await evictOldestIdleRenderSession()
     const manifest = template.manifest
-    pendingSessions.set(key, {
+    const session = {
       kind: 'html-template',
       directory: sessionDirectory,
       packageDirectory,
@@ -1546,7 +1568,8 @@ async function startTemplateRenderSession({ m, conn, key, mediaInfo, quotedFileN
       outputPath: null,
       outputFileName: null,
       outputSize: 0
-    })
+    }
+    pendingSessions.set(key, session)
     global.__alvarethRenderJobs = Math.max(0, Number(global.__alvarethRenderJobs) || 0) + 1
     console.log('[RENDER] Sesi template dibuat:', {
       fileName: quotedFileName,
@@ -1555,6 +1578,33 @@ async function startTemplateRenderSession({ m, conn, key, mediaInfo, quotedFileN
       extractedBytes: formatBytes(extracted.totalBytes),
       requiredPhotos: manifest.requiredPhotos
     })
+    if (Number(manifest.requiredPhotos || 0) === 0) {
+      // Template yang tidak butuh foto sama sekali langsung dirender —
+      // sebelumnya bot malah meminta 0 foto lalu menunggu selamanya, karena
+      // collectTemplatePhoto mengembalikan diam-diam saat received >= needed
+      // (0 >= 0) dan tidak ada jalur yang memulai render.
+      session.processing = true
+      session.processingStartedAt = Date.now()
+      session.cancelRequested = false
+      session.abortController = new AbortController()
+      session.progress = {
+        percent: 0,
+        stage: 'Merender template',
+        detail: 'Template ' + manifest.title + ' tidak membutuhkan foto.',
+        updatedAt: Date.now()
+      }
+      await safeReact(m, '🎬')
+      await safeReply(
+        m,
+        '🎬 Template diterima: ' + manifest.title +
+        '\nUkuran: ' + manifest.width + 'x' + manifest.height + ' · ' + manifest.fps + ' fps · durasi ' + manifest.duration + ' detik' +
+        '\n\nTemplate ini tidak membutuhkan foto, jadi langsung dirender. ⚙️ Render mulai diproses di background. Gunakan *.render cancel* untuk menghentikan.'
+      )
+      void processTemplateRenderJob({ conn, m, key, session }).catch(error => {
+        console.error('[RENDER] Render template 0 foto gagal:', error?.stack || error)
+      })
+      return
+    }
     return safeReply(m, formatTemplatePhotoRequest(manifest))
   } catch (error) {
     if (sessionDirectory) await fs.rm(sessionDirectory, { recursive: true, force: true }).catch(() => {})

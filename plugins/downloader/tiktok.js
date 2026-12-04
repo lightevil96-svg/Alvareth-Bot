@@ -768,8 +768,8 @@ async function videoHasMotion(filePath, durationSeconds) {
     }
     return total / frames[0].length >= 1.0
   } catch (error) {
-    // Fail open: a broken motion check must not block a render that the
-    // loop/zoom filters already built to move.
+    // Fail open: a broken motion check must not block sending a Live
+    // Photo clip that was already rendered.
     console.warn('[TikTok] Pemeriksaan gerak video gagal, hasil tetap dikirim:', error?.message || error)
     return true
   } finally {
@@ -777,9 +777,11 @@ async function videoHasMotion(filePath, durationSeconds) {
   }
 }
 
-// Still photo -> moving video (Ken Burns): a slow zoom-in over the whole
-// duration plus the original audio. This is honestly labelled as an effect
-// on a still photo in the caption, never as an original Live Photo clip.
+// Still photo -> video: the photo is held completely still for the whole
+// duration plus the original audio — no zoom, pan, Ken Burns or any other
+// motion effect, exactly as the owner asked (gambar + musik saja). This is
+// honestly labelled as a still photo in the caption, never as an original
+// Live Photo clip.
 async function renderTikTokStillPhotoVideo(imageUrl, audioUrl, outputPath, requestedDurationSeconds = 0) {
   if (!/^https?:\/\//i.test(String(imageUrl || ''))) {
     throw new Error('URL foto TikTok tidak tersedia untuk dijadikan video.')
@@ -818,7 +820,6 @@ async function renderTikTokStillPhotoVideo(imageUrl, audioUrl, outputPath, reque
         : 5
     }
 
-    const totalFrames = Math.max(30, Math.round(duration * 30))
     const args = [
       '-hide_banner', '-loglevel', 'error', '-y',
       '-loop', '1', '-framerate', '30', '-t', String(duration), '-i', imagePath
@@ -827,8 +828,9 @@ async function renderTikTokStillPhotoVideo(imageUrl, audioUrl, outputPath, reque
     args.push(
       '-map', '0:v:0',
       ...(hasAudio ? ['-map', '1:a:0'] : []),
-      '-vf', 'scale=1440:2560:force_original_aspect_ratio=increase,crop=1440:2560,' +
-        "zoompan=z='1+0.15*on/" + totalFrames + "':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=720x1280:fps=30,format=yuv420p",
+      // No zoompan / Ken Burns / pan: the still image is only scaled and
+      // padded to 720x1280 and held as-is, so every frame is identical.
+      '-vf', 'scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p',
       '-c:v', 'libx264',
       '-preset', 'veryfast',
       '-threads:v', '2',
@@ -838,7 +840,7 @@ async function renderTikTokStillPhotoVideo(imageUrl, audioUrl, outputPath, reque
       '-movflags', '+faststart',
       outputPath
     )
-    await runFfmpeg(args, { durationSeconds: duration, label: 'Render foto diam + efek zoom' })
+    await runFfmpeg(args, { durationSeconds: duration, label: 'Render foto diam + musik (tanpa efek)' })
     const info = await fsp.stat(outputPath)
     if (info.size < 4096 || info.size > MAX_VIDEO_BYTES) {
       throw new Error('Hasil video foto diam tidak valid atau melebihi batas 150 MB.')
@@ -874,10 +876,10 @@ async function sendTikTokSinglePhotoVideo(conn, m, {
         if (moves) {
           rendered = liveRendered
         } else {
-          console.warn('[TikTok] Klip Live Photo foto ke-' + photoIndex + ' ternyata diam; fallback ke efek zoom foto diam.')
+          console.warn('[TikTok] Klip Live Photo foto ke-' + photoIndex + ' ternyata diam; fallback ke foto diam + musik (tanpa efek).')
         }
       } catch (error) {
-        console.warn('[TikTok] Render Live Photo foto ke-' + photoIndex + ' gagal, fallback ke efek zoom foto diam:', error?.message || error)
+        console.warn('[TikTok] Render Live Photo foto ke-' + photoIndex + ' gagal, fallback ke foto diam + musik (tanpa efek):', error?.message || error)
       }
     }
     if (!rendered) {
@@ -893,7 +895,7 @@ async function sendTikTokSinglePhotoVideo(conn, m, {
       '',
       isLive
         ? '✅ *Klip gerak asli berhasil dijadikan video*'
-        : '✅ *Foto diam berhasil dijadikan video bergerak (efek zoom)*',
+        : '✅ *Foto diam berhasil dijadikan video (tanpa efek)*',
       '',
       '🖼️ *Foto:* ' + photoIndex + ' dari ' + photoCount,
       '📝 *Judul:* ' + String(title || 'TikTok Photo Post'),
@@ -901,7 +903,7 @@ async function sendTikTokSinglePhotoVideo(conn, m, {
       '⏱️ *Durasi:* ' + Math.round(rendered.duration) + ' detik',
       isLive
         ? '🔁 Gerakan asli Live Photo diulang sampai musik selesai.'
-        : '🔍 Foto di-zoom perlahan selama video berjalan (bukan klip Live Photo asli).',
+        : '🖼️ Foto tampil diam selama video berjalan, tanpa efek zoom atau gerakan (bukan klip Live Photo asli).',
       rendered.hasAudio
         ? '🎵 Musik asli diputar satu kali tanpa restart.'
         : (isLive
@@ -956,15 +958,25 @@ async function sendTikTokPhotoPostMenu(conn, m, { url, images, liveVideos = [], 
     title: '1. Ambil semua foto',
     description: 'Kirim semua ' + images.length + ' foto asli',
     id: usedPrefix + 'ttphotoall ' + url
-  }, {
-    header: '',
-    title: '2. Pilih satu foto untuk dijadikan video',
-    description: 'Foto Live Photo memakai klip gerak asli; foto diam dibuat bergerak (efek zoom)',
-    id: usedPrefix + 'ttfotopilih ' + url
   }]
 
-  if (images.length > 1) {
+  if (images.length === 1) {
+    // Satu foto saja: tidak ada yang perlu dipilih dan tidak ada "semua"
+    // yang perlu digabung — tombolnya langsung "Jadikan Video" untuk foto
+    // satu-satunya itu (ttfoto2video ... 1), tanpa menu pilih foto.
     rows.push({
+      header: '',
+      title: '2. Jadikan Video',
+      description: 'Foto ini dijadikan video (gambar + musik asli, tanpa efek)',
+      id: usedPrefix + 'ttfoto2video ' + url + ' 1'
+    })
+  } else {
+    rows.push({
+      header: '',
+      title: '2. Pilih satu foto untuk dijadikan video',
+      description: 'Foto Live Photo memakai klip gerak asli; foto diam dijadikan video tanpa efek',
+      id: usedPrefix + 'ttfotopilih ' + url
+    }, {
       header: '',
       title: '3. Semua foto → video',
       description: 'Gabungkan semua foto menjadi satu slideshow',
@@ -973,8 +985,8 @@ async function sendTikTokPhotoPostMenu(conn, m, { url, images, liveVideos = [], 
   }
 
   const livePhotoStatus = livePhotoCount > 0
-    ? '🎞️ Live Photo terdeteksi: ' + livePhotoCount + ' klip gerak asli. Foto biasa tetap bisa dijadikan video bergerak (efek zoom).'
-    : 'ℹ️ Klip gerak Live Photo belum terbaca. Foto biasa tetap bisa dijadikan video bergerak (efek zoom) lewat menu "Pilih satu foto" atau slideshow.'
+    ? '🎞️ Live Photo terdeteksi: ' + livePhotoCount + ' klip gerak asli. Foto biasa tetap bisa dijadikan video (gambar + musik asli, tanpa efek).'
+    : 'ℹ️ Klip gerak Live Photo belum terbaca. Foto biasa tetap bisa dijadikan video (gambar + musik asli, tanpa efek) lewat menu "Pilih satu foto" atau slideshow.'
   await sendMessageWithReconnect(conn, m.chat, {
     text: 'Pilih tindakan untuk postingan foto TikTok (' + images.length + ' foto).\n\n' + livePhotoStatus,
     footer: global.namebot || 'Alvareth Bot',
@@ -1094,13 +1106,13 @@ async function sendPhotoToVideoActionMenus(conn, m, { url, images, liveVideos = 
         title: (hasMotion ? '🎞️ Live Photo ' : '🖼️ Foto ') + (index + 1) + ' → Video',
         description: hasMotion
           ? 'Klip gerak asli tersedia; ulangi sampai musik selesai'
-          : 'Foto diam dijadikan video bergerak (efek zoom) + musik asli',
+          : 'Foto diam dijadikan video (gambar + musik asli, tanpa efek)',
         id: usedPrefix + 'ttfoto2video ' + url + ' ' + (index + 1)
       }
     })
     try {
       await sendMessageWithReconnect(conn, m.chat, {
-        text: 'Pilih foto yang ingin dijadikan video. Foto Live Photo memakai klip gerak asli; foto biasa dibuat bergerak dengan efek zoom halus + musik asli.',
+        text: 'Pilih foto yang ingin dijadikan video. Foto Live Photo memakai klip gerak asli; foto biasa dijadikan video tanpa efek, hanya gambar + musik asli.',
         footer: global.namebot || 'Alvareth Bot',
         optionText: 'Pilih Foto',
         optionTitle: '🎞️ Pilih Foto → Video',
@@ -1725,7 +1737,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
       if (!hasPhotoPost) throw new Error('Tautan ini bukan postingan foto/slideshow TikTok.')
       if (res.images.length === 1) {
         // Satu foto tanpa klip Live Photo tetap dirender: foto diam
-        // dijadikan video bergerak dengan efek zoom (bukan Live Photo).
+        // dijadikan video tanpa efek, hanya gambar + musik (bukan Live Photo).
         await sendTikTokSinglePhotoVideo(conn, m, {
           liveVideoUrl: res.liveVideos?.[0],
           imageUrl: res.images[0],
@@ -1780,7 +1792,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
     if (isSlideshowCustomCommand) {
       if (!hasPhotoPost) throw new Error('Tautan ini bukan postingan foto/slideshow TikTok.')
       if (res.images.length === 1) {
-        // Durasi custom tetap dihormati untuk foto diam (efek zoom);
+        // Durasi custom tetap dihormati untuk foto diam (tanpa efek);
         // untuk Live Photo, durasi mengikuti klip/musik seperti biasa.
         const customDurations = actionTail ? parseTikTokSlideDurations(actionTail, 1) : [0]
         await sendTikTokSinglePhotoVideo(conn, m, {
@@ -1849,7 +1861,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 
       const liveVideoUrl = res.liveVideos?.[photoIndex - 1]
       // Foto diam tidak lagi ditolak: tanpa klip Live Photo, foto
-      // dijadikan video bergerak dengan efek zoom + musik asli.
+      // dijadikan video tanpa efek + musik asli.
       await sendTikTokSinglePhotoVideo(conn, m, {
         liveVideoUrl,
         imageUrl: res.images[photoIndex - 1],

@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 import { downloadIncomingImage } from '../plugins/owner/render.js'
 
 // Regression for the live failure 2026-11-27: all four template photos were
@@ -98,4 +99,34 @@ test('m.download() dipakai sebagai jalan terakhir bila tidak ada payload mentah'
   const conn = {}
   const buffer = await downloadIncomingImage(m, conn)
   assert.deepEqual(buffer, jpeg)
+})
+
+// Regression: template dengan requiredPhotos 0 dulu tidak pernah dirender —
+// startTemplateRenderSession membalas "bot membutuhkan 0 foto" lalu menunggu
+// selamanya, karena collectTemplatePhoto diam-diam return saat 0 >= 0 dan
+// tidak ada jalur yang memulai render. Kini 0 foto langsung dirender.
+test('template 0 foto langsung dirender, bukan diminta fotonya', async () => {
+  const plugin = await readFile(new URL('../plugins/owner/render.js', import.meta.url), 'utf8')
+  const starter = plugin
+    .split('async function startTemplateRenderSession')[1]
+    .split('async function processTemplateRenderJob')[0]
+  assert.match(starter, /Number\(manifest\.requiredPhotos \|\| 0\) === 0/)
+  assert.match(starter, /tidak membutuhkan foto, jadi langsung dirender/)
+  assert.match(starter, /processTemplateRenderJob\(\{ conn, m, key, session \}\)/)
+  // Foto tetap tidak diminta untuk template 0 foto.
+  assert.doesNotMatch(
+    starter.split('if (Number(manifest.requiredPhotos')[0],
+    /formatTemplatePhotoRequest\(manifest\)/
+  )
+  const status = plugin
+    .split("if (action === 'status')")[1]
+    .split("if (action === 'send')")[0]
+  assert.match(status, /if \(needed === 0\)/)
+  assert.match(status, /tidak membutuhkan foto dan siap dirender/)
+  assert.match(status, /\.render retry/)
+  const collector = plugin
+    .split('async function collectTemplatePhoto')[1]
+    .split('async function startTemplateRenderSession')[0]
+  assert.match(collector, /if \(needed === 0\)/)
+  assert.match(collector, /processTemplateRenderJob\(\{ conn, m, key, session \}\)/)
 })

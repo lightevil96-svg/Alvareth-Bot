@@ -183,13 +183,16 @@ test('Live Photo extractor reads the canonical nested live_photo.video shape', (
   }), null)
 })
 
-test('Still photos render as moving video and Live Photo output is motion-checked', async () => {
+test('Still photos render as a static video (image + music only, no zoom effect) and Live Photo output is motion-checked', async () => {
   const plugin = await readFile(new URL('../plugins/downloader/tiktok.js', import.meta.url), 'utf8')
   const stillRenderer = plugin
     .split('async function renderTikTokStillPhotoVideo')[1]
     .split('async function sendTikTokSinglePhotoVideo')[0]
-  assert.match(stillRenderer, /zoompan/)
-  assert.match(stillRenderer, /scale=1440:2560:force_original_aspect_ratio=increase,crop=1440:2560/)
+  // No zoompan filter anywhere in the FFmpeg args (the word only survives
+  // in an explanatory comment saying it must NOT be used).
+  assert.doesNotMatch(stillRenderer, /zoompan=z=/)
+  assert.doesNotMatch(stillRenderer, /scale=1440:2560/)
+  assert.match(stillRenderer, /scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280/)
   assert.match(stillRenderer, /'-loop', '1', '-framerate', '30'/)
   assert.match(stillRenderer, /duration = Math\.min\(audioDuration, 60\)/)
 
@@ -204,7 +207,8 @@ test('Still photos render as moving video and Live Photo output is motion-checke
     .split('async function sendTikTokPhotoAlbum')[0]
   assert.match(sender, /videoHasMotion\(outputPath, liveRendered\.duration\)/)
   assert.match(sender, /renderTikTokStillPhotoVideo\(imageUrl, audioUrl, outputPath, durationSeconds\)/)
-  assert.match(sender, /Foto diam berhasil dijadikan video bergerak \(efek zoom\)/)
+  assert.match(sender, /Foto diam berhasil dijadikan video \(tanpa efek\)/)
+  assert.match(sender, /tanpa efek zoom atau gerakan/)
   assert.match(sender, /bukan klip Live Photo asli/)
   assert.match(sender, /mode = 'still'/)
 })
@@ -230,11 +234,18 @@ test('TikTok photo menu always offers select-one-photo and all-photo video actio
   assert.match(menu, /title: '2\. Pilih satu foto untuk dijadikan video'/)
   assert.match(menu, /id: usedPrefix \+ 'ttfotopilih ' \+ url/)
   assert.match(menu, /title: '3\. Semua foto → video'/)
+  // Satu foto saja: tidak ada picker dan tidak ada "Semua foto → video" —
+  // tombolnya langsung "Jadikan Video" untuk foto satu-satunya itu.
+  assert.match(menu, /images\.length === 1/)
+  assert.match(menu, /title: '2\. Jadikan Video'/)
+  assert.match(menu, /id: usedPrefix \+ 'ttfoto2video ' \+ url \+ ' 1'/)
   assert.match(selectedMenu, /images\.map\(\(_image, index\) => index\)/)
   assert.doesNotMatch(selectedMenu, /filter\(index => Boolean\(liveVideos\[index\]\)\)/)
   // Still photos are no longer refused: every row offers video, with the
-  // still-photo rows honestly labelled as a zoom effect, not Live Photo.
-  assert.match(selectedMenu, /efek zoom/)
+  // still-photo rows honestly labelled as no-effect (image + music only),
+  // not Live Photo.
+  assert.match(selectedMenu, /tanpa efek/)
+  assert.doesNotMatch(selectedMenu, /efek zoom/)
   assert.match(slideshow, /res\.liveVideos\?\.\[0\]/)
   assert.match(custom, /res\.liveVideos\?\.\[0\]/)
   assert.match(selected, /res\.liveVideos\?\.\[photoIndex - 1\]/)
@@ -295,12 +306,12 @@ test('TikTok plugin dispatches metadata-only provider fallback and protects phot
   assert.match(plugin, /\(res\.isPhotoPost \|\| res\.type === 'image'\) && !hasPhotoPost/)
 })
 
-test('Ken Burns still-photo render actually moves (frames differ over time)', async t => {
+test('Still-photo render holds the image still (frames are identical over time, no zoom)', async t => {
   if (spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).error) {
     t.skip('ffmpeg is not installed')
     return
   }
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'tiktok-kenburns-test-'))
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'tiktok-still-test-'))
   try {
     const still = path.join(dir, 'still.jpg')
     const out = path.join(dir, 'out.mp4')
@@ -312,29 +323,37 @@ test('Ken Burns still-photo render actually moves (frames differ over time)', as
     assert.equal(makeStill.status, 0, 'test still image must be created')
 
     const duration = 5
-    const totalFrames = duration * 30
     const render = spawnSync('ffmpeg', [
       '-hide_banner', '-loglevel', 'error', '-y',
       '-loop', '1', '-framerate', '30', '-t', String(duration), '-i', still,
-      '-vf', 'scale=1440:2560:force_original_aspect_ratio=increase,crop=1440:2560,' +
-        "zoompan=z='1+0.15*on/" + totalFrames + "':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=720x1280:fps=30,format=yuv420p",
+      '-vf', 'scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p',
       '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p',
       '-an', '-movflags', '+faststart', out
     ], { stdio: 'ignore' })
-    assert.equal(render.status, 0, 'Ken Burns render must succeed')
+    assert.equal(render.status, 0, 'still-photo render must succeed')
 
+    // Same filter the plugin uses, sampled as raw RGB: a held still image
+    // scores ~0 mean abs diff, while any zoom/pan would score >1.
     const frames = []
     for (const at of ['0.5', '2.5', '4.5']) {
-      const frame = path.join(dir, 'frame-' + at + '.png')
+      const frame = path.join(dir, 'frame-' + at + '.raw')
       const grab = spawnSync('ffmpeg', [
         '-hide_banner', '-loglevel', 'error', '-y',
-        '-ss', at, '-i', out, '-frames:v', '1', frame
+        '-ss', at, '-i', out, '-frames:v', '1',
+        '-f', 'rawvideo', '-pix_fmt', 'rgb24', frame
       ], { stdio: 'ignore' })
       assert.equal(grab.status, 0, 'frame at ' + at + 's must be extractable')
       frames.push(await readFile(frame))
     }
-    assert.ok(!frames[0].equals(frames[1]), 'frames at 0.5s and 2.5s must differ (video moves)')
-    assert.ok(!frames[1].equals(frames[2]), 'frames at 2.5s and 4.5s must differ (video keeps moving)')
+    assert.equal(frames[0].length, frames[1].length)
+    assert.equal(frames[1].length, frames[2].length)
+    const meanAbsDiff = (a, b) => {
+      let total = 0
+      for (let index = 0; index < a.length; index++) total += Math.abs(a[index] - b[index])
+      return total / a.length
+    }
+    assert.ok(meanAbsDiff(frames[0], frames[1]) < 1.0, 'frames at 0.5s and 2.5s must be identical (no motion)')
+    assert.ok(meanAbsDiff(frames[1], frames[2]) < 1.0, 'frames at 2.5s and 4.5s must be identical (no motion)')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
