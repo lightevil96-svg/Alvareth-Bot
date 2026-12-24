@@ -27,6 +27,7 @@ import {
   parseRenderDurationSeconds,
   createRenderProgressReporter
 } from '../../lib/render-script.js'
+import { updateCurrentJob } from '../../lib/progress.js'
 
 const VIDEO_EXTENSIONS = new Set([
   '3gp', 'avi', 'flv', 'm4v', 'mkv', 'mov', 'mp4', 'mpeg', 'mpg', 'mts', 'ts', 'webm', 'wmv'
@@ -289,7 +290,10 @@ function createRenderTerminalProgressReporter(session) {
   heartbeatTimer.unref?.()
 
   return {
-    update: progress.update,
+    update(percent, stage, detail, force) {
+      updateCurrentJob({ stage: stage || 'Merender', percent })
+      return progress.update(percent, stage, detail, force)
+    },
     async close() {
       if (closed) return
       closed = true

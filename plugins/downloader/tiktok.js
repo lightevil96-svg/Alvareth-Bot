@@ -2,6 +2,7 @@ import { generateWAMessageFromContent, proto } from 'baileys'
 import { tiktokSearch, tiktokScrape, getTikTokPhotoPost } from '../../lib/scrape/tikwm.js'
 import { downloadYoutubeVideoYtDlp, cleanupDownload as cleanupYtDlpDownload } from '../../lib/scrape/youtube.js'
 import axios from 'axios'
+import { updateCurrentJob, setCurrentJobRange, reportCurrentJobFraction } from '../../lib/progress.js'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import os from 'node:os'
@@ -319,6 +320,7 @@ function terminalProgress(label, percent, elapsedSeconds, etaSeconds, detail = '
 }
 
 function runFfmpeg(args, { durationSeconds = 0, label = 'Konversi MP4' } = {}) {
+  setCurrentJobRange(65, 85, label)
   return new Promise((resolve, reject) => {
     const startedAt = Date.now()
     const child = spawn('ffmpeg', [...args.slice(0, -1), '-progress', 'pipe:1', '-nostats', args[args.length - 1]], { stdio: ['ignore', 'pipe', 'pipe'] })
@@ -341,6 +343,7 @@ function runFfmpeg(args, { durationSeconds = 0, label = 'Konversi MP4' } = {}) {
         const rate = currentSeconds / Math.max(elapsed, 0.1)
         const eta = rate > 0 ? Math.max(0, (durationSeconds - currentSeconds) / rate) : NaN
         terminalProgress(label, percent, elapsed, eta, 'FFmpeg')
+        reportCurrentJobFraction(percent / 100, label)
       }
     })
     child.stderr.on('data', chunk => {
@@ -353,7 +356,7 @@ function runFfmpeg(args, { durationSeconds = 0, label = 'Konversi MP4' } = {}) {
     child.once('close', code => {
       const elapsed = (Date.now() - startedAt) / 1000
       process.stdout.write('\r[TikTok] ' + label + (code === 0 ? ' | 100.0% | selesai dalam ' : ' | GAGAL setelah ') + formatDuration(elapsed) + '                    \n')
-      if (code === 0) return resolve()
+      if (code === 0) { reportCurrentJobFraction(1, label); return resolve() }
       reject(new Error('FFmpeg gagal (kode ' + code + '): ' + (stderr.trim() || 'output MP4 tidak dapat dibuat')))
     })
   })
@@ -437,6 +440,7 @@ async function getMediaDuration(filePath) {
 }
 
 async function downloadVideoFile(url, destination) {
+  setCurrentJobRange(20, 60, 'Mengunduh video')
   const response = await axios.get(url, {
     responseType: 'stream',
     timeout: 120000,
@@ -477,12 +481,15 @@ async function downloadVideoFile(url, destination) {
           (contentLength > 0 ? ' / ' + (contentLength / 1024 / 1024).toFixed(2) + ' MB' : '') +
           ' @ ' + (speed / 1024 / 1024).toFixed(2) + ' MB/s'
         terminalProgress('Unduh video', percent, elapsed, eta, detail)
+        if (contentLength > 0) reportCurrentJobFraction(bytes / contentLength, 'Mengunduh video')
+        else updateCurrentJob({ stage: 'Mengunduh video' })
       }
       callback(null, chunk)
     }
   })
 
   await pipeline(response.data, limiter, fs.createWriteStream(destination))
+  reportCurrentJobFraction(1, 'Mengunduh video')
   const downloadElapsed = (Date.now() - startedAt) / 1000
   process.stdout.write('\r[TikTok] Unduh video | 100.0% | selesai dalam ' + formatDuration(downloadElapsed) + '                    \n')
   const info = await fsp.stat(destination)
@@ -553,12 +560,18 @@ async function normalizeVideoToMp4(input, output, knownInfo = null, targetResolu
 }
 
 async function downloadToBuffer(url, maxBytes = MAX_VIDEO_BYTES) {
+  setCurrentJobRange(20, 60, 'Mengunduh media')
   const response = await axios.get(url, {
     responseType: 'arraybuffer', timeout: 120000, maxRedirects: 5, maxContentLength: maxBytes,
+    onDownloadProgress: event => {
+      if (event.total > 0) reportCurrentJobFraction(event.loaded / event.total, 'Mengunduh media')
+      else updateCurrentJob({ stage: 'Mengunduh media' })
+    },
     headers: { 'user-agent': 'Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 Chrome/132.0.0.0 Mobile Safari/537.36', referer: 'https://www.tikwm.com/' }
   })
   const buffer = Buffer.from(response.data)
   if (!buffer.length || buffer.length > maxBytes) throw new Error('Media TikTok kosong atau melebihi batas ukuran.')
+  reportCurrentJobFraction(1, 'Mengunduh media')
   return buffer
 }
 
@@ -912,6 +925,7 @@ async function sendTikTokSinglePhotoVideo(conn, m, {
       '',
       '✨ _Downloaded by Alvareth Bot_ ✨'
     ].join('\n')
+    updateCurrentJob({ stage: 'Mengirim hasil', percent: 90 })
     await sendMessageWithReconnect(conn, m.chat, {
       video: rendered.buffer,
       mimetype: 'video/mp4',
@@ -948,6 +962,7 @@ async function sendTikTokPhotoAlbum(conn, m, { images, title, author }) {
     image: { url: image },
     caption: index === 0 ? caption : ''
   }))
+  updateCurrentJob({ stage: 'Mengirim album foto', percent: 90 })
   await sendMessageWithReconnect(conn, m.chat, { album: imageMessages }, { quoted: m, noAlvarethPreview: true })
 }
 
@@ -1619,7 +1634,8 @@ function safeFilename(value) {
   return (name || 'tiktok-video') + '.mp4'
 }
 
-let handler = async (m, { conn, text, usedPrefix, command }) => {
+let handler = async (m, { conn, text, usedPrefix, command, progress }) => {
+  const prog = progress || m.progress || null
   await reactSafe(conn, m, '✨')
 
   const isPhotoOnlyCommand = /^ttfoto$/i.test(command)
@@ -1661,6 +1677,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
     }
 
     if (!url) {
+      prog?.update('Mencari TikTok', 10)
       const results = await tiktokSearch(input)
       if (!results.length) throw new Error('Hasil TikTok tidak ditemukan.')
       url = results[0].url
@@ -1686,6 +1703,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
           '📝 *Judul:* ' + cachedPhoto.title + '\n' +
           '👤 *Kreator:* ' + cachedPhoto.author + '\n\n' +
           '✨ _Downloaded by ' + (global.namebot || 'Alvareth Bot') + '_'
+        prog?.update('Mengirim foto', 90)
         await sendMessageWithReconnect(conn, m.chat, {
           image: cachedPhoto.imageBuffer,
           caption: photoCaption
@@ -1698,7 +1716,10 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 
     const needsPhotoPost = isPhotoActionCommand
     let res = needsPhotoPost ? getCachedPhotoPost(url) : null
-    if (!res) res = await tiktokScrape(url)
+    if (!res) {
+      prog?.update('Mengambil info TikTok', 10)
+      res = await tiktokScrape(url)
+    }
     if (!res) throw new Error('Gagal mengambil data TikTok. Pastikan tautan masih aktif dan dapat diakses.')
     if (res?.type === 'image' && Array.isArray(res.images) && res.images.length > 0) cachePhotoPost(url, res)
     if (res.isAmbiguousShortLink) {
@@ -1721,6 +1742,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 
     if (isPhotoAllCommand) {
       if (!hasPhotoPost) throw new Error('Tautan ini bukan postingan foto/slideshow TikTok.')
+      prog?.update('Menyiapkan album foto', 60)
       await sendTikTokPhotoAlbum(conn, m, { images: res.images, title, author: uploader })
       await reactSafe(conn, m, '✅')
       return
@@ -1729,6 +1751,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
     if (isPhotoSelectCommand) {
       if (!hasPhotoPost) throw new Error('Tautan ini bukan postingan foto/slideshow TikTok.')
       await sendPhotoToVideoActionMenus(conn, m, { url, images: res.images, liveVideos: res.liveVideos || [], usedPrefix })
+      prog?.waiting('Menunggu pilihan user')
       await reactSafe(conn, m, '✅')
       return
     }
@@ -1752,6 +1775,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
       }
       if (!actionTail) {
         await sendTikTokSlideshowDurationMenu(conn, m, { url, usedPrefix })
+        prog?.waiting('Menunggu pilihan user')
         await reactSafe(conn, m, '✅')
         return
       }
@@ -1763,6 +1787,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
       const tempDir = await createTikTokTempDir('slideshow-output')
       const outputPath = path.join(tempDir, 'tiktok-slideshow.mp4')
       try {
+        prog?.update('Merender slideshow', 65)
         const rendered = await renderTikTokPhotoSlideshow(res.images, res.audio, durations, outputPath)
         const videoCaption = [
           '🎬 *ALVARETH TIKTOK SLIDESHOW*',
@@ -1776,6 +1801,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
           '',
           '✨ _Downloaded by Alvareth Bot_ ✨'
         ].join('\n')
+        prog?.update('Mengirim hasil', 90)
         await sendMessageWithReconnect(conn, m.chat, {
           video: rendered.buffer,
           mimetype: 'video/mp4',
@@ -1810,6 +1836,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
       }
       if (!actionTail) {
         await sendTikTokSlideshowInstructions(conn, m, { url, imageCount: res.images.length, usedPrefix })
+        prog?.waiting('Menunggu pilihan user')
         await reactSafe(conn, m, '✅')
         return
       }
@@ -1817,6 +1844,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
       const tempDir = await createTikTokTempDir('slideshow-custom-output')
       const outputPath = path.join(tempDir, 'tiktok-slideshow-custom.mp4')
       try {
+        prog?.update('Merender slideshow', 65)
         const rendered = await renderTikTokPhotoSlideshow(res.images, res.audio, durations, outputPath)
         const videoCaption = [
           '🎬 *ALVARETH TIKTOK SLIDESHOW CUSTOM*',
@@ -1830,6 +1858,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
           '',
           '✨ _Downloaded by Alvareth Bot_ ✨'
         ].join('\n')
+        prog?.update('Mengirim hasil', 90)
         await sendMessageWithReconnect(conn, m.chat, {
           video: rendered.buffer,
           mimetype: 'video/mp4',
@@ -1879,6 +1908,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
       if (!hasPhotoPost) {
         throw new Error('Foto asli tidak tersedia dari provider TikTok saat ini. Jalankan .tt lagi untuk membuat tombol foto baru; perintah .ttfoto tidak akan mengirim ulang video.')
       }
+      prog?.update('Mengirim foto', 90)
       await sendMessageWithReconnect(conn, m.chat, {
         image: { url: res.images[0] },
         caption: '📷 *FOTO ASLI TIKTOK*\n\n' +
@@ -1912,6 +1942,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
       await sendTikTokCaptionCopyButton(conn, m, title).catch(error =>
         console.warn('[TikTok] Gagal mengirim tombol salin caption:', error?.message || error))
       await sendTikTokPhotoPostMenu(conn, m, { url, images: res.images, liveVideos: res.liveVideos || [], usedPrefix })
+      prog?.waiting('Menunggu pilihan user')
       await reactSafe(conn, m, '✅')
       return
     }
@@ -1924,6 +1955,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
       const fallbackSourceUrl = getTikTokFallbackSourceUrl(res, url)
       let prepared
       try {
+        prog?.update('Mengunduh dan merender video', 20)
         prepared = await prepareBestTikTokVideo(res, fallbackSourceUrl, targetQuality)
       } catch (error) {
         const photoPost = error?.photoPost
@@ -1950,6 +1982,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
           await sendTikTokCaptionCopyButton(conn, m, photoTitle).catch(error =>
             console.warn('[TikTok] Gagal mengirim tombol salin caption:', error?.message || error))
           await sendTikTokPhotoPostMenu(conn, m, { url, images: photoPost.images, liveVideos: photoPost.liveVideos || [], usedPrefix })
+          prog?.waiting('Menunggu pilihan user')
           await reactSafe(conn, m, '✅')
           return
         }
@@ -1962,6 +1995,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
       const media = prepared.size > MAX_INLINE_VIDEO_BYTES
         ? { document: prepared.buffer }
         : { video: prepared.buffer }
+      prog?.update('Mengirim hasil', 90)
       await sendMessageWithReconnect(conn, m.chat, {
         ...media,
         mimetype: 'video/mp4',
@@ -1981,6 +2015,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
     }
 
     if (res.audio && !isQualityCommand) {
+      prog?.update('Mengirim audio', 95)
       await sendMessageWithReconnect(conn, m.chat, {
         audio: { url: res.audio },
         mimetype: 'audio/mpeg'
@@ -1989,6 +2024,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 
     await reactSafe(conn, m, '✅')
   } catch (e) {
+    prog?.fail(String(e?.message || e).split('\n')[0])
     releasePhotoAction(photoActionKey)
     await reactSafe(conn, m, '❌')
     console.error('[TikTok Downloader]', e?.stack || e)

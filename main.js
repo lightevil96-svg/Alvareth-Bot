@@ -25,6 +25,7 @@ import { makeWASocket } from './lib/simple.js'
 import { createPairingCodeRequester, normalizePairingPhoneNumber } from './lib/whatsapp-pairing.js'
 import { getWhatsAppWebSocketState, hasLinkedWhatsAppSession, isWhatsAppRestartRequired, isWhatsAppSocketOpen, trackWhatsAppSocket } from './lib/whatsapp-connection.js'
 import { createWhatsAppReconnectController } from './lib/whatsapp-reconnect.js'
+import { resetProgressOnStartup } from './lib/progress.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
@@ -33,6 +34,8 @@ const RUNTIME_DATA_DIR = process.env.ALVARETH_DATA_DIR
   ? resolve(process.env.ALVARETH_DATA_DIR)
   : join(homedir(), '.alvareth-bot-data')
 mkdirSync(RUNTIME_DATA_DIR, { recursive: true })
+// Job proses sisa restart ditandai terputus agar panel tidak menggantung.
+resetProgressOnStartup()
 
 const LEGACY_DATABASE_PATH = join(__dirname, 'database.json')
 const DATABASE_PATH = join(RUNTIME_DATA_DIR, 'database.json')

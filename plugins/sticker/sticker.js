@@ -8,7 +8,8 @@ import {
 import { createStickerFromBuffer, stickerLimits } from './sticker-engine.js'
 import { planStickerVideo } from '../../lib/sticker-duration.js'
 
-let handler = async (m, { conn, args = [], usedPrefix = '.', command = 's' }) => {
+let handler = async (m, { conn, args = [], usedPrefix = '.', command = 's', progress }) => {
+  const prog = progress || m.progress || null
   let stage = 'membaca pesan'
   let mediaType = ''
   let mime = ''
@@ -28,6 +29,7 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 's' }) =>
 
   try {
     stage = 'membaca media yang direply'
+    prog?.update('Membaca media', 5)
     let q = null
     try { q = m.quoted } catch (error) {
       console.warn('[STICKER] Serializer reply gagal:', error?.message || error)
@@ -87,6 +89,7 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 's' }) =>
     }))
 
     if (!isImage && !isVideo) {
+      prog?.fail('Bukan gambar/video yang bisa dijadikan stiker.')
       await react('❌')
       return sendText(hasReply
         ? '❌ Pesan yang dibalas terdeteksi, tetapi bukan gambar/video yang bisa dijadikan stiker. Coba reply langsung ke foto atau video aslinya.'
@@ -110,6 +113,7 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 's' }) =>
     }
 
     stage = 'mengunduh media'
+    prog?.update('Mengunduh media', 20)
     await react('🕒')
     let buffer = null
 
@@ -136,6 +140,7 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 's' }) =>
     }
 
     stage = 'mengonversi ke WebP'
+    prog?.update('Mengonversi ke stiker', 70)
     const [packnameRaw, ...authorParts] = args.join(' ').split('|')
     const packname = (packnameRaw || global.stickpack || 'Alvareth Bot').trim()
     const author = (authorParts.join('|') || global.stickauth || '').trim()
@@ -147,6 +152,7 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 's' }) =>
     })
 
     stage = 'mengirim stiker ke WhatsApp'
+    prog?.update('Mengirim stiker', 90)
     // Send the sticker as a native media message, without quoting the original
     // link/media. This avoids the old sendFile preview metadata path entirely.
     await conn.sendMessage(m.chat, {
@@ -154,6 +160,7 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 's' }) =>
       mimetype: 'image/webp'
     })
 
+    prog?.finish('Stiker terkirim.')
     await react('✨')
     console.log('[STICKER] Berhasil', JSON.stringify({
       mediaType,
@@ -162,6 +169,8 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 's' }) =>
       outputBytes: stickerBuffer.length
     }))
   } catch (error) {
+    prog?.update({ stage: 'Gagal saat ' + stage })
+    prog?.fail(String(error?.message || error || 'Stiker gagal dibuat.').split('\n')[0])
     const detail = String(error?.message || error || 'Kesalahan tidak diketahui')
       .replace(/https?:\/\/[^\s"'<>]+/gi, '[URL disamarkan]')
       .replace(/\s+/g, ' ')

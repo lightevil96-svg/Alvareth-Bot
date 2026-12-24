@@ -2,6 +2,7 @@ import axios from 'axios'
 import * as cheerio from 'cheerio'
 import { fileTypeFromBuffer } from 'file-type'
 import { downloadInstagramMediaYtDlp } from '../../lib/scrape/youtube.js'
+import { updateCurrentJob, failJob, currentJobId } from '../../lib/progress.js'
 
 
 const MAX_MEDIA_BYTES = 150 * 1024 * 1024
@@ -859,12 +860,14 @@ async function resolveInstagramMedia(inputUrl) {
 let handler = async (m, { conn, args, text, command }) => {
   const input = String(text || args?.[0] || '').trim()
   if (!input) {
+    failJob(currentJobId(), 'Tautan Instagram belum diberikan.')
     return conn.sendMessage(m.chat, {
       text: 'Contoh: .' + command + ' https://www.instagram.com/reel/xxxx/'
     }, { quoted: m, noAlvarethPreview: true })
   }
 
   if (!isInstagramUrl(input)) {
+    failJob(currentJobId(), 'Tautan Instagram tidak valid.')
     return conn.sendMessage(m.chat, {
       text: '❌ Tautan Instagram tidak valid. Kirim tautan postingan atau Reel Instagram yang lengkap.'
     }, { quoted: m, noAlvarethPreview: true })
@@ -873,6 +876,7 @@ let handler = async (m, { conn, args, text, command }) => {
   await m.react('🕒')
   try {
     const parsedUrl = normalizeInstagramInput(input)
+    updateCurrentJob({ stage: 'Mengambil dan mengunduh media Instagram', percent: 30 })
     const result = await resolveInstagramMedia(parsedUrl)
     let sentCount = 0
 
@@ -912,6 +916,10 @@ let handler = async (m, { conn, args, text, command }) => {
         }
       }
 
+      updateCurrentJob({
+        stage: 'Mengirim media ' + (i + 1) + ' dari ' + result.files.length,
+        percent: 70 + Math.round(((i + 1) / Math.max(1, result.files.length)) * 25)
+      })
       const sent = await conn.sendMessage(m.chat, message, {
         quoted: m,
         noAlvarethPreview: true
@@ -926,6 +934,7 @@ let handler = async (m, { conn, args, text, command }) => {
     console.log('[IG Downloader] Berhasil mengirim ' + sentCount + '/' + result.files.length +
       ' media ke ' + m.chat + ' melalui ' + result.provider)
   } catch (error) {
+    failJob(currentJobId(), String(error?.message || error).split('\n')[0])
     console.error('[IG Downloader]', error?.stack || error)
     await m.react('❌')
     return conn.sendMessage(m.chat, {

@@ -42,6 +42,7 @@ import {
   synthesizeVoScript,
   VoError
 } from '../../lib/vo.js'
+import { updateCurrentJob, finishJob, failJob, currentJobId } from '../../lib/progress.js'
 import {
   downloadQuotedMedia,
   getMediaInfoFromMessageContent,
@@ -202,6 +203,7 @@ async function runVoJob(m, conn, { apiKey, scriptText, usedPrefix = '.' }) {
     parsed = parseVoScript(scriptText)
     segments = buildVoSegments(parsed)
   } catch (error) {
+    failJob(currentJobId(), 'Format naskah tidak terbaca.')
     try { await m.reply('❌ ' + (error instanceof VoError ? error.userMessage : 'Format naskah tidak terbaca.')) } catch {}
     return
   }
@@ -209,6 +211,7 @@ async function runVoJob(m, conn, { apiKey, scriptText, usedPrefix = '.' }) {
 
   const key = jobKey(m)
   if (activeJobs.has(key)) {
+    failJob(currentJobId(), 'Proses .vo sebelumnya masih berjalan.')
     try { await m.reply('⏳ Proses .vo sebelumnya masih berjalan. Tunggu sampai selesai, lalu coba lagi.') } catch {}
     return
   }
@@ -232,13 +235,22 @@ async function runVoJob(m, conn, { apiKey, scriptText, usedPrefix = '.' }) {
     const resumeNote = doneRuns > 0
       ? ' (' + doneRuns + '/' + parsed.runs.length + ' RUN sudah selesai, dilanjutkan dari checkpoint)'
       : ''
+    updateCurrentJob({ stage: 'Membuat suara (' + parsed.runs.length + ' RUN)', percent: 10 })
     await m.reply('🎙️ Memproses ' + segments.length + ' bagian suara (' + parsed.runs.length + ' RUN)' + resumeNote + ', mohon tunggu...')
 
     const result = await synthesizeVoScript({
       apiKey,
       scriptText,
       directory: checkpointDir,
+      onRunComplete: async (info) => {
+        const total = Math.max(1, parsed.runs.length)
+        updateCurrentJob({
+          stage: 'RUN ' + (info.runIndex + 1) + '/' + total + ' selesai',
+          percent: 10 + Math.round(((info.runIndex + 1) / total) * 75)
+        })
+      },
       onRateLimitWait: async (info) => {
+        updateCurrentJob({ stage: 'Menunggu batas permintaan (429), lanjut otomatis' })
         if (rateLimitNotified) return
         rateLimitNotified = true
         const seconds = Math.max(1, Math.round((info.waitMs || 65000) / 1000))
@@ -247,6 +259,7 @@ async function runVoJob(m, conn, { apiKey, scriptText, usedPrefix = '.' }) {
         } catch {}
       }
     })
+    updateCurrentJob({ stage: 'Mengirim narasi', percent: 90 })
     const audio = await readFile(result.outputPath)
 
     // 1 pesan akhir: hasil sebagai dokumen agar tidak terkompresi.
@@ -261,12 +274,14 @@ async function runVoJob(m, conn, { apiKey, scriptText, usedPrefix = '.' }) {
     if (result.warnings?.length) {
       console.log('[VO] Peringatan:', result.warnings.join(' | '))
     }
+    finishJob(currentJobId(), 'Narasi terkirim.')
     // Sukses: hapus checkpoint + metadata job terakhir.
     await rm(checkpointDir, { recursive: true, force: true }).catch(() => {})
     await clearVoLastJob().catch(() => {})
   } catch (error) {
     // Satu-satunya pesan error: antrean sudah dihentikan di lib/vo.js.
     // Checkpoint dibiarkan supaya render bisa dilanjutkan (.vo lanjut).
+    failJob(currentJobId(), String(error?.message || 'Voiceover gagal.').split('\n')[0])
     console.error('[VO] Gagal:', error?.code || error?.name || 'vo-error', error?.message || error)
     const message = error instanceof VoError
       ? error.userMessage

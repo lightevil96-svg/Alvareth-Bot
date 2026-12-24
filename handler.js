@@ -3,6 +3,7 @@ import { getMentionedJids, getQuotedSenderCandidates } from './lib/message-targe
 import { extractSelectedCommandId, unwrapInteractiveMessageContent } from './lib/interactive-command.js'
 import { resolveAutoDownload, findAutoDownloadPrefix, claimAutoDownloadMessage, runAutoDownloadJob, isStandaloneOwnLinkMessage, wasBotSentMessage } from './lib/auto-download.js'
 import { getWhatsAppWebSocketState, isWhatsAppSocketOpen } from './lib/whatsapp-connection.js'
+import { startJob, finishJob, failJob, bindJobToMessage, createProgressHandle, runWithJobContext, getJob } from './lib/progress.js'
 
 if (!global.__ALVARETH_AUTODL_ROUTER_ANNOUNCED) {
     global.__ALVARETH_AUTODL_ROUTER_ANNOUNCED = true
@@ -90,6 +91,33 @@ async function sendErrorReport(conn, m, error, pluginName = 'handler', command =
             console.error('[ERROR REPORT] Gagal mengirim fallback laporan:', fallbackError?.stack || fallbackError)
         }
     }
+}
+
+
+// Judul ramah untuk status proses di panel (generik, tanpa isi pesan user).
+const PROGRESS_TITLES = {
+    tt: 'TikTok Downloader', tiktok: 'TikTok Downloader',
+    ttfoto: 'TikTok Downloader', ttfoto2video: 'TikTok Downloader',
+    ttphotoall: 'TikTok Downloader', ttfotopilih: 'TikTok Downloader',
+    ttslideshow: 'TikTok Downloader', ttslideshowcustom: 'TikTok Downloader',
+    ttquality: 'TikTok Downloader',
+    sa: 'Stiker Audio (.sa)', stickeraudio: 'Stiker Audio (.sa)',
+    s: 'Stiker (.s)', sticker: 'Stiker (.s)', stiker: 'Stiker (.s)',
+    render: 'Render Template', vo: 'Voiceover (.vo)', clip: 'Clip Video'
+}
+function progressTitleFor(command, pluginName) {
+    if (PROGRESS_TITLES[command]) return PROGRESS_TITLES[command]
+    const base = String(pluginName || '').split('/').pop().replace(/\.js$/i, '')
+    const label = (base || command || 'fitur').replace(/[-_]+/g, ' ').trim()
+    return label ? label.charAt(0).toUpperCase() + label.slice(1) : 'Proses bot'
+}
+function safeProgressError(error) {
+    const first = String(error?.message || error || 'Proses gagal.').split('\n')[0]
+    return first
+        .replace(/https?:\/\/[^\s"'<>]+/gi, '[tautan]')
+        .replace(/[\w.+-]+@(?:s\.whatsapp\.net|g\.us|lid|c\.us)/gi, '[id]')
+        .replace(/\+?\d[\d\s().-]{7,}\d/g, '[nomor]')
+        .slice(0, 180) || 'Proses gagal.'
 }
 
 export async function handler(chatUpdate) {
@@ -1151,12 +1179,29 @@ for (let name in global.plugins) {
                     continue 
                 }
 
+                // Status proses panel: setiap perintah yang benar-benar
+                // dieksekusi jadi satu job (plugin.all/before tidak).
+                const progressFeature = (Array.isArray(plugin.tags) && plugin.tags[0])
+                    || String(name || '').split('/')[0] || 'fitur'
+                const progressJobId = startJob({
+                    feature: String(progressFeature),
+                    command,
+                    title: progressTitleFor(command, name),
+                    chatType: m.isGroup ? 'group' : 'private',
+                    stage: 'Memproses perintah',
+                    percent: null
+                })
+                bindJobToMessage(m, progressJobId)
+                const progress = createProgressHandle(progressJobId)
+                try { m.progress = progress } catch {}
+
                 let extra = {
     match, usedPrefix, noPrefix, _args, args, command, text, conn: this,
     participants, groupMetadata, user, bot,
     isROwner, isOwner, isRAdmin, isAdmin,
     isBotAdmin, isPrems,
     senderPN: m.senderPN,
+    progress,
     chatUpdate, __dirname: ___dirname, __filename
                 }
 
@@ -1170,8 +1215,14 @@ for (let name in global.plugins) {
                 }
 
                 try {
-                    if (isAutoDownloadTarget) await runAutoDownloadJob(() => plugin.call(this, m, extra))
-                    else await plugin.call(this, m, extra)
+                    await runWithJobContext(progressJobId, async () => {
+                        if (isAutoDownloadTarget) await runAutoDownloadJob(() => plugin.call(this, m, extra))
+                        else await plugin.call(this, m, extra)
+                    })
+                    // Plugin boleh memfinalkan sendiri (done/waiting/fail,
+                    // mis. menu TikTok menunggu pilihan atau .sa gagal tapi
+                    // ditangani sendiri); selain itu handler yang menutup job.
+                    if (getJob(progressJobId)?.status === 'running') finishJob(progressJobId)
                     if (isImagePlugin) {
                         console.log(`[IMAGE] ✓ Handler selesai | command=.${command} | durasi=${((Date.now() - imageStartedAt) / 1000).toFixed(2)}s`)
                     }
@@ -1181,6 +1232,7 @@ for (let name in global.plugins) {
                         console.error(`[IMAGE] ✗ Gagal | command=.${command} | durasi=${((Date.now() - imageStartedAt) / 1000).toFixed(2)}s | error=${e?.message || String(e)}`)
                     }
                     m.error = e
+                    failJob(progressJobId, safeProgressError(e))
                     console.error('[PLUGIN COMMAND ERROR]', name, command, e)
                     await sendErrorReport(this, m, e, name, command)
                 } finally {

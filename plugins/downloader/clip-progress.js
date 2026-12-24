@@ -1,5 +1,6 @@
-// Terminal-only progress reporter for the .clip command.
+// Progress reporter for the .clip command: terminal log + panel job status.
 // This module intentionally has no WhatsApp/Baileys connection or chat API.
+import { updateCurrentJob, finishJob, failJob, currentJobId } from '../../lib/progress.js'
 const MIN_PERCENT_DELTA = 5
 const MIN_PROGRESS_INTERVAL_MS = 1_000
 const DETAIL_INTERVAL_MS = 4_000
@@ -35,6 +36,11 @@ export function createClipProgress({ jobId, range = '', startedAt = Date.now(), 
   function report(percent, detail, force = false) {
     const line = String(detail || '').trim()
     if (!line) return
+    // Cerminkan ke status proses panel (tanpa URL/isi pesan).
+    updateCurrentJob({
+      stage: line.replace(/^\[(?:stage|download|ffmpeg|quality)\]\s*/i, '').replace(/^[\u{1F300}-\u{1FAFF}\u2600-\u27BF\uFE0F\s]+/u, '').slice(0, 120) || 'Memproses clip',
+      percent: clampPercent(percent) === null ? undefined : clampPercent(percent)
+    })
     const now = Date.now()
     const numeric = clampPercent(percent)
     const transferMatch = line.match(/\[(download|ffmpeg)\]/i)
@@ -86,6 +92,8 @@ export function createClipProgress({ jobId, range = '', startedAt = Date.now(), 
       report(null, '[stage] ' + String(label || 'Memproses'), true)
     },
     finish(outcome, message) {
+      if (outcome === 'success') finishJob(currentJobId(), 'Clip terkirim.')
+      else failJob(currentJobId(), String(message || 'Clip gagal.').split('\n')[0])
       const status = outcome === 'success' ? '✓ Selesai' : '✗ Gagal'
       logger.log('[CLIP:' + jobId + '] ' + status + ' | +' +
         elapsedSeconds(startedAt) + 's | ' + String(message || '').trim())

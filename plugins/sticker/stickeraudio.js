@@ -36,7 +36,8 @@ import {
 // pengiriman native gagal (upload error, koneksi tanpa relay/upload),
 // plugin jatuh kembali ke v1 — stiker + audio terpisah — dan
 // mengatakannya di chat, bukan mengirim stiker diam-diam.
-let handler = async (m, { conn, args = [], usedPrefix = '.', command = 'sa' }) => {
+let handler = async (m, { conn, args = [], usedPrefix = '.', command = 'sa', progress }) => {
+  const prog = progress || m.progress || null
   let stage = 'membaca pesan'
   let mediaType = ''
   let mime = ''
@@ -59,6 +60,7 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 'sa' }) =
 
   try {
     stage = 'membaca media yang direply'
+    prog?.update('Membaca media', 5)
     let q = null
     try { q = m.quoted } catch (error) {
       console.warn('[STICKER-AUDIO] Serializer reply gagal:', error?.message || error)
@@ -111,12 +113,14 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 'sa' }) =
     }))
 
     if (kind === 'unsupported' || kind === 'audio-only') {
+      prog?.fail('Media tidak bisa dijadikan stiker audio.')
       await react('❌')
       return sendText(kind === 'audio-only'
         ? '❌ Audio saja tidak bisa jadi stiker audio — butuh gambar/video sebagai visualnya. Balas audio dengan gambar + *' + usedPrefix + command + '*, atau balas video bersuara dengan *' + usedPrefix + command + '*.'
         : '❌ Tidak ada video/gambar + audio yang bisa dijadikan stiker audio.\n' + usage)
     }
     if (kind === 'image-only') {
+      prog?.fail('Gambar tidak punya audio.')
       await react('❌')
       return sendText('❌ Gambar ini tidak punya audio. Balas audio dengan gambar ini + *' + usedPrefix + command + '*, atau pakai *' + usedPrefix + 's* untuk stiker biasa tanpa suara.')
     }
@@ -144,6 +148,7 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 'sa' }) =
     )
 
     stage = 'mengunduh media'
+    prog?.update('Mengunduh media', 20)
     await react('🕒')
 
     let videoBuffer = null
@@ -163,6 +168,7 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 'sa' }) =
           safeGet(() => q?.seconds) ?? 0
         )
         if (Number.isFinite(seconds) && seconds > stickerAudioLimits.maxVideoSeconds) {
+          prog?.fail('Video terlalu panjang untuk stiker audio.')
           await react('❌')
           return sendText('❌ Video terlalu panjang. Maksimal ' + formatDurationSeconds(stickerAudioLimits.maxVideoSeconds) + ' untuk stiker audio.')
         }
@@ -203,6 +209,7 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 'sa' }) =
     }
 
     stage = 'menyiapkan audio'
+    prog?.update('Menyiapkan audio', 45)
     let audioOgg = null
     let audioWarning = ''
     let stickerSource = videoBuffer
@@ -226,6 +233,7 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 'sa' }) =
     }
 
     stage = 'mengonversi ke stiker'
+    prog?.update('Mengonversi ke stiker', 70)
     const { packname: packnameRaw, author: authorRaw } = parseStickerAudioArgs(args.join(' '))
     const packname = (packnameRaw || global.stickpack || 'Alvareth Bot').trim()
     const author = (authorRaw || global.stickauth || '').trim()
@@ -242,6 +250,7 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 'sa' }) =
     })
 
     stage = 'mengirim stiker audio ke WhatsApp'
+    prog?.update('Mengirim stiker audio', 90)
     let sentNative = false
     if (audioOgg) {
       try {
@@ -272,6 +281,7 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 'sa' }) =
       }
     }
 
+    prog?.finish('Stiker audio terkirim.')
     await react('✨')
     console.log('[STICKER-AUDIO] Berhasil', JSON.stringify({
       kind,
@@ -283,6 +293,8 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 'sa' }) =
       outputBytes: stickerBuffer.length
     }))
   } catch (error) {
+    prog?.update({ stage: 'Gagal saat ' + stage })
+    prog?.fail(String(error?.message || error || 'Stiker audio gagal dibuat.').split('\n')[0])
     const detail = String(error?.message || error || 'Kesalahan tidak diketahui')
       .replace(/https?:\/\/[^\s"'<>]+/gi, '[URL disamarkan]')
       .replace(/\s+/g, ' ')
