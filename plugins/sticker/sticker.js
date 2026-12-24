@@ -1,5 +1,6 @@
 import { getQuotedStanzaId, resolveQuotedMediaInfo, downloadQuotedMedia } from '../../lib/simple.js'
 import { createStickerFromBuffer, stickerLimits } from './sticker-engine.js'
+import { planStickerVideo } from '../../lib/sticker-duration.js'
 
 let handler = async (m, { conn, args = [], usedPrefix = '.', command = 's' }) => {
   let stage = 'membaca pesan'
@@ -82,9 +83,12 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 's' }) =>
         safeGet(() => quotedInfo?.media?.seconds) ??
         0
       )
-      if (Number.isFinite(seconds) && seconds > stickerLimits.maxVideoSeconds) {
-        await react('❌')
-        return sendText('❌ Video terlalu panjang. Maksimal ' + stickerLimits.maxVideoSeconds + ' detik untuk stiker animasi.')
+      // Video lebih panjang dari batas tidak ditolak: engine memotongnya
+      // dengan ffmpeg -t maxVideoSeconds, jadi 10 detik pertama yang dipakai.
+      const plan = planStickerVideo(seconds, stickerLimits.maxVideoSeconds)
+      if (plan.trimSeconds) {
+        console.log('[STICKER] Video ' + plan.originalSeconds + ' detik dipotong menjadi ' +
+          plan.trimSeconds + ' detik pertama untuk stiker animasi.')
       }
     }
 

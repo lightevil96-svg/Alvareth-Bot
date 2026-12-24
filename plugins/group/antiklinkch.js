@@ -1,3 +1,5 @@
+import { resolveMessageTarget } from '../../lib/message-target.js'
+
 let handler = async (m, { args, isAdmin, isOwner }) => {
   if (!m.isGroup) return m.reply("Fitur ini hanya bisa dipakai di grup.")
   if (!(isAdmin || isOwner)) return m.reply("Khusus admin.")
@@ -61,7 +63,7 @@ handler.before = async (m, { conn, isBotAdmin, usedPrefix, isAdmin }) => {
     })
   } catch {}
 
-  let who = m.mentionedJid[0] || m.quoted?.sender || m.sender
+  let who = resolveMessageTarget(m) || m.sender
 
   return conn.sendMessage(m.chat, {
     text: `@${who.split('@')[0]} dilarang share link saluran di sini.`,

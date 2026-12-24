@@ -1,3 +1,5 @@
+import { getMentionedJids } from '../../lib/message-target.js'
+
 let handler = async (m, { conn, args, usedPrefix, command, isAdmin }) => {
     if (!m.isGroup) return m.reply('Hanya bisa di grup!')
     if (!isAdmin) return m.reply('Hanya admin yang bisa pakai!')
@@ -23,7 +25,7 @@ handler.before = async function (m, { conn, isBotAdmin, participants }) {
     if (!chat || !chat.antiHidetag) return 
 
     const groupSize = participants.length
-    const mentioned = m.msg?.contextInfo?.mentionedJid || []
+    const mentioned = getMentionedJids(m)
 
     if (mentioned.length >= groupSize || (mentioned.length > 10 && !m.isAdmin)) {
         try {

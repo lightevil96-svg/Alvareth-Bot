@@ -1,25 +1,31 @@
-let handler = async (m, { conn, participants, command }) => {
+import { resolveMessageTarget, findParticipant } from '../../lib/message-target.js'
+
+let handler = async (m, { conn, participants = [], command }) => {
     if (!m.isGroup) throw 'Fitur ini hanya untuk grup!'
 
-    let who = m.mentionedJid?.[0] || m.quoted?.sender
+    // Target dari mention/reply payload mentah, dicocokkan ke peserta lewat
+    // alias @lid <-> nomor; yang dipakai participant.id dari metadata grup.
+    const who = resolveMessageTarget(m, participants)
     if (!who) throw `Tag atau reply member yang ingin di${command}!`
 
-    let user = participants.find(v => v.id === who)
-    if (!user) throw 'Member tidak ditemukan!'
+    const user = findParticipant([who], participants)
+    if (!user) throw 'Member tidak ditemukan di grup ini!'
+
+    const targetId = user.id || who
 
     if (command === 'promote') {
         if (user.admin) throw 'Dia sudah menjadi admin!'
-        await conn.groupParticipantsUpdate(m.chat, [who], 'promote')
-        m.reply(`✅ Berhasil mempromosikan @${who.split('@')[0]} menjadi admin.`, null, {
-            mentions: [who]
+        await conn.groupParticipantsUpdate(m.chat, [targetId], 'promote')
+        m.reply(`✅ Berhasil mempromosikan @${String(targetId).split('@')[0]} menjadi admin.`, null, {
+            mentions: [targetId]
         })
     }
 
     if (command === 'demote') {
         if (!user.admin) throw 'Dia bukan admin!'
-        await conn.groupParticipantsUpdate(m.chat, [who], 'demote')
-        m.reply(`✅ Berhasil menurunkan @${who.split('@')[0]} dari admin.`, null, {
-            mentions: [who]
+        await conn.groupParticipantsUpdate(m.chat, [targetId], 'demote')
+        m.reply(`✅ Berhasil menurunkan @${String(targetId).split('@')[0]} dari admin.`, null, {
+            mentions: [targetId]
         })
     }
 }

@@ -1,4 +1,5 @@
 import { smsg } from './lib/simple.js'
+import { getMentionedJids, getQuotedSenderCandidates } from './lib/message-target.js'
 import { extractSelectedCommandId, unwrapInteractiveMessageContent } from './lib/interactive-command.js'
 import { resolveAutoDownload, findAutoDownloadPrefix, claimAutoDownloadMessage, runAutoDownloadJob, isStandaloneOwnLinkMessage, wasBotSentMessage } from './lib/auto-download.js'
 import { getWhatsAppWebSocketState, isWhatsAppSocketOpen } from './lib/whatsapp-connection.js'
@@ -285,23 +286,24 @@ if (m.sender?.endsWith('@lid')) {
     }
 }
 
-m.mentionedJidPN = []
+// Mention dan pengirim reply diturunkan dari payload mentah juga, bukan
+// hanya serializer: m.mentionedJid/m.quoted bisa kosong atau hanya @lid
+// setelah protobuf normalization, padahal contextInfo aslinya lengkap.
+m.mentionedJidPN = await Promise.all(
+    getMentionedJids(m).map(async jid => {
+        if (!jid?.endsWith('@lid')) return jid
 
-if (Array.isArray(m.mentionedJid)) {
-    m.mentionedJidPN = await Promise.all(
-        m.mentionedJid.map(async jid => {
-            if (!jid?.endsWith('@lid')) return jid
+        const resolved = await conn.findUserId(jid).catch(() => null)
+        return resolved?.phoneNumber || jid
+    })
+)
 
-            const resolved = await conn.findUserId(jid).catch(() => null)
-            return resolved?.phoneNumber || jid
-        })
-    )
-}
+const quotedSenderCandidates = getQuotedSenderCandidates(m)
+m.quotedSenderPN = quotedSenderCandidates.find(jid => jid.endsWith('@s.whatsapp.net')) ||
+    quotedSenderCandidates[0] || null
 
-m.quotedSenderPN = m.quoted?.sender || null
-
-if (m.quoted?.sender?.endsWith('@lid')) {
-    const resolved = await conn.findUserId(m.quoted.sender).catch(() => null)
+if (m.quotedSenderPN?.endsWith('@lid')) {
+    const resolved = await conn.findUserId(m.quotedSenderPN).catch(() => null)
 
     if (resolved?.phoneNumber) {
         m.quotedSenderPN = resolved.phoneNumber
