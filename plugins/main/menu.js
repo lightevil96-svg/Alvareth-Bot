@@ -163,7 +163,10 @@ ${global.dmenuf || '┗––––––––––✦'}
           interactiveAsTemplate: false
         }, { quoted: m })
 
-        await playSound()
+        // Audio menu opsional (hampir 1MB): jangan blokir selesainya
+        // perintah menu menunggu upload audio, apalagi saat koneksi
+        // WhatsApp sedang reconnect. Kegagalan sudah ditangani di dalam.
+        void playSound()
         return
       }
     }
@@ -194,7 +197,10 @@ ${toSmallCaps('ketik salah satu menu di atas')}
           caption
         }, { quoted: m })
 
-        await playSound()
+        // Audio menu opsional (hampir 1MB): jangan blokir selesainya
+        // perintah menu menunggu upload audio, apalagi saat koneksi
+        // WhatsApp sedang reconnect. Kegagalan sudah ditangani di dalam.
+        void playSound()
         return
       }
     }

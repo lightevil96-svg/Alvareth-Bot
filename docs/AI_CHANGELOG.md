@@ -1,3 +1,12 @@
+## 2026-12-24 — `.menu` balas ~3 menit: metadata grup tanpa timeout + audio menu memblokir
+
+- **Gejala (owner, 2026-12-24 18.43 WIB):** mengetik `.menu` saja balasannya sampai sekitar 3 menit. Panel Proses: job menu mulai 18.36.31 masih `running`; menu sebelumnya selesai 0,8 dan 9,1 detik. CPU/RAM Chromebook longgar (load 0,10, RAM bebas 2,1GB), jadi bukan kekurangan resource.
+- **Bukti log:** perintah `.menu` diterima handler dan plugin cocok, lalu tepat sesudahnya `Reconnect dijadwalkan 3 detik lagi. Detail: Connection was lost`; pesan-pesan backlog sesudah reconnect diproses tidak berurutan. Pengiriman menu (gambar + tombol interaktif, lalu audio `media/tes.mp3` 954KB) antre di socket yang sedang reconnect.
+- **Akar masalah:** handler memanggil `await conn.groupMetadata(m.chat)` untuk SETIAP pesan grup tanpa timeout dan tanpa memakai cache store, sehingga perintah sesederhana menu ikut menggantung saat koneksi WhatsApp tersendat. Menu juga `await playSound()` sehingga perintah baru dianggap selesai setelah upload audio opsional hampir 1MB beres.
+- **Perbaikan:** handler memakai `this.chats[m.chat].metadata` dari store bila ada (diperbarui event grup + refresh latar belakang tanpa memblokir), dan fetch tanpa cache dibatasi `Promise.race` 5 detik dengan fallback `{}`. Audio menu kini `void playSound()` (kegagalan tetap ditangani di dalam fungsi) di kedua style menu.
+- **File diubah:** `handler.js`, `plugins/main/menu.js`, `tests/menu-speed.test.js` (baru), `package.json` (script `test:menuspeed` + rantai `npm test`; deploy merge script saja demi canvas ^3 lokal), `AI_CONTEXT.md`, `docs/AI_CHANGELOG.md`.
+- **Tes:** `npm run test:menuspeed` 2/2. Batasan jujur: bila koneksi WhatsApp benar-benar putus saat pesan dikirim, balasan tetap menunggu reconnect — perbaikan ini menghilangkan penundaan tambahan dari fetch metadata dan upload audio, bukan menghilangkan putusnya koneksi.
+
 ## 2026-12-24 — Database kosong setiap restart: loadDatabase tidak pernah membaca file
 
 - **Gejala (owner, 2026-12-24 18.28 WIB):** grup yang kedua centangnya (Diizinkan + Boleh .swgc) dinyalakan di panel lalu Simpan & Restart, centangnya kembali off dan bot tetap tidak bisa mengakses grup itu. Pemeriksaan live: `settings.groupAccess`/`swgcAccess` tidak ada di database, diagnostik startup selalu `usersLoaded:0`, dan `database.json` menyusut tiap restart (118KB/21 user -> 40KB/7 -> 24KB/4 -> 6KB/1) — bukan cuma pengaturan grup yang hilang, seluruh database ter-reset setiap bot restart.

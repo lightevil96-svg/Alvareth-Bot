@@ -755,8 +755,33 @@ if (global.db.data.chats[m.chat]?.autolevelup) {
     m.exp += Math.ceil(Math.random() * 10)
 }
 
-        const groupMetadata = m.isGroup ? await conn.groupMetadata(m.chat).catch(() => ({})) : {}
-        const participants = m.isGroup ?(groupMetadata.participants || []) : []
+        // Metadata grup: pakai cache store bila ada. Memanggil
+        // conn.groupMetadata() untuk SETIAP pesan grup membuat perintah
+        // sederhana seperti .menu ikut menggantung saat koneksi WhatsApp
+        // tersendat/reconnect (live 24 Des 2026: .menu diterima, koneksi
+        // putus, balasan baru sampai ~3 menit kemudian). Cache diperbarui
+        // event grup di lib/store.js; refresh latar belakang di bawah
+        // menjaga admin/anggota tetap segar tanpa memblokir perintah.
+        // Tanpa cache, fetch dibatasi 5 detik agar handler tidak hang.
+        let groupMetadata = {}
+        if (m.isGroup) {
+            const cachedMetadata = this.chats?.[m.chat]?.metadata
+            if (cachedMetadata?.participants?.length) {
+                groupMetadata = cachedMetadata
+                conn.groupMetadata(m.chat).then(fresh => {
+                    if (fresh?.participants?.length && this.chats?.[m.chat]) {
+                        this.chats[m.chat].metadata = fresh
+                        this.chats[m.chat].subject = fresh.subject
+                    }
+                }).catch(() => {})
+            } else {
+                groupMetadata = await Promise.race([
+                    conn.groupMetadata(m.chat).catch(() => ({})),
+                    delay(5000).then(() => ({}))
+                ]) || {}
+            }
+        }
+        const participants = m.isGroup ? (groupMetadata.participants || []) : []
         
 const normalizeIdentity = value => {
   const values = new Set()
