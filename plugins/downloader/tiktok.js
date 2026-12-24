@@ -34,7 +34,6 @@ import {
 } from '../../lib/tiktok-fastpath.js'
 
 const MAX_VIDEO_BYTES = 150 * 1024 * 1024
-const MAX_INLINE_VIDEO_BYTES = 50 * 1024 * 1024
 const MAX_TIKTOK_PHOTOS = 40
 const MAX_TIKTOK_PHOTO_BYTES = 120 * 1024 * 1024
 // Budget lunak perburuan kualitas tertinggi lintas provider
@@ -2450,9 +2449,13 @@ let handler = async (m, { conn, text, usedPrefix, command, progress }) => {
         throw error
       }
       const fileName = safeFilename(title + (isQualityCommand ? '-' + targetQuality + 'p' : ''))
-      const media = prepared.size > MAX_INLINE_VIDEO_BYTES
-        ? { document: prepared.buffer }
-        : { video: prepared.buffer }
+      // Preferensi owner (24 Des 2026): hasil .tt SELALU video biasa,
+      // tidak pernah dokumen, berapa pun ukurannya. Aturan lama mengirim
+      // dokumen untuk hasil >50MB demi kualitas utuh; owner menolak
+      // tampilan dokumen dan menerima risiko WhatsApp menolak/mengompres
+      // video yang sangat besar. Jangan kembalikan cabang dokumen ini
+      // tanpa persetujuan owner.
+      const media = { video: prepared.buffer }
       prog?.update('Mengirim hasil', 90)
       await sendMessageWithReconnect(conn, m.chat, {
         ...media,

@@ -1,3 +1,11 @@
+## 2026-12-24 — Hasil .tt selalu video biasa, tidak pernah dokumen
+
+- **Permintaan (owner, 2026-12-24 19.41 WIB):** setelah dijelaskan video TikTok terakhir (1080x1080, 60fps, 19,65 Mbps, 56,8MB, selesai 19.32 WIB) dikirim sebagai dokumen karena aturan lama hasil >50MB menjadi dokumen, owner memilih tegas: "Selalu kirim video biasa, jangan dokumen". Pilihan kompres ke maksimal 50MB dan tetap dokumen sama-sama ditolak.
+- **Perubahan:** cabang `prepared.size > MAX_INLINE_VIDEO_BYTES ? { document: prepared.buffer } : { video: prepared.buffer }` di `plugins/downloader/tiktok.js` diganti selalu `{ video: prepared.buffer }`; konstanta `MAX_INLINE_VIDEO_BYTES` dihapus; komentar preferensi owner ditambahkan agar cabang dokumen tidak dikembalikan tanpa persetujuan owner. Jalur slideshow/foto-video memang sudah selalu video dan tidak berubah.
+- **Konsekuensi yang diterima owner:** video sangat besar (mendekati/melebihi batas kirim WhatsApp sekitar 64MB) bisa ditolak WhatsApp atau dikompres server; bot tidak lagi menyelamatkannya sebagai dokumen dan tidak mengompresnya sendiri. Kualitas tertinggi tetap dipertahankan apa adanya.
+- **File diubah:** `plugins/downloader/tiktok.js`, `tests/tiktok-workflow.test.js` (asersi dokumen dibalik menjadi dilarang), `AI_CONTEXT.md`, `docs/AI_CHANGELOG.md`.
+- **Tes:** `npm run test:tiktok` dan `node --check plugins/downloader/tiktok.js` (hasil di laporan deploy). Uji live video >50MB berikutnya oleh owner: harus tampil sebagai video biasa yang bisa diputar langsung.
+
 ## 2026-12-24 — `.menu` balas ~3 menit: metadata grup tanpa timeout + audio menu memblokir
 
 - **Gejala (owner, 2026-12-24 18.43 WIB):** mengetik `.menu` saja balasannya sampai sekitar 3 menit. Panel Proses: job menu mulai 18.36.31 masih `running`; menu sebelumnya selesai 0,8 dan 9,1 detik. CPU/RAM Chromebook longgar (load 0,10, RAM bebas 2,1GB), jadi bukan kekurangan resource.

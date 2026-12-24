@@ -290,7 +290,8 @@ test('TikTok downloads send caption-free MP4s and a single menu for the initial 
   const download = plugin.split('const fileName = safeFilename(title + (isQualityCommand')[1]
     .split('} else if (!res.audio)')[0]
   const [sendMedia, sendMenu] = download.split('if (!isQualityCommand && prepared.sourceInfo)')
-  assert.match(sendMedia, /document: prepared\.buffer/)
+  assert.doesNotMatch(sendMedia, /document: prepared\.buffer/)
+  assert.doesNotMatch(plugin, /MAX_INLINE_VIDEO_BYTES/)
   assert.match(sendMedia, /video: prepared\.buffer/)
   assert.doesNotMatch(sendMedia, /caption\s*:/)
   assert.doesNotMatch(download, /sendTikTokCaptionCopyButton/)
