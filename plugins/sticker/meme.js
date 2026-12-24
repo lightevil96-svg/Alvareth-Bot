@@ -1,11 +1,6 @@
-import { sticker } from '../../lib/sticker.js'
 import { resolveCommandMediaInfo } from '../../lib/simple.js'
-import axios from 'axios'
-import FormData from 'form-data'
-import fs from 'fs'
-import os from 'os'
-import path from 'path'
-import { randomUUID } from 'crypto'
+import { renderMemeImage } from '../../lib/meme-render.js'
+import { createStickerFromBuffer } from './sticker-engine.js'
 
 // Sticker meme — `.smeme <teks atas>|<teks bawah>`.
 //
@@ -14,6 +9,14 @@ import { randomUUID } from 'crypto'
 // serializer reply saja — node itu bisa kehilangan mimetype padahal
 // medianya ada di payload mentah/cache, dan perintah lalu ditolak
 // "Balas media dengan perintah" (kejadian live 2026-12-24).
+//
+// Teks meme dirender LOKAL (lib/meme-render.js, sharp + SVG) dan stiker
+// dibuat engine lokal yang sama dengan .s/.sa. Dulu gambar user diunggah
+// ke uguu.se lalu dirender api.memegen.link; DNS ke uguu.se gagal dari
+// Chromebook user (EAI_AGAIN, live 2026-12-24 16.12) dan gambar user
+// memang tidak seharusnya dikirim ke pihak ketiga untuk diberi teks.
+// lib/sticker.js lama juga tidak dipakai: jalur pertamanya mengunggah
+// buffer ke layanan stiker pihak ketiga.
 
 function shortError(error) {
   return String(error?.message || error || 'kesalahan tidak diketahui')
@@ -23,37 +26,14 @@ function shortError(error) {
     .slice(0, 200)
 }
 
-async function uguu(filePath) {
-  const form = new FormData()
-  form.append('files[]', fs.createReadStream(filePath))
-  let data
-  try {
-    ;({ data } = await axios.post('https://uguu.se/upload', form, {
-      headers: { ...form.getHeaders() },
-      timeout: 60000,
-      maxBodyLength: Infinity,
-      maxContentLength: Infinity
-    }))
-  } catch (error) {
-    throw new Error('Upload gambar ke uguu.se gagal: ' + shortError(error))
-  }
-  const url = data?.files?.[0]?.url
-  if (typeof url !== 'string' || !/^https:\/\//i.test(url)) {
-    throw new Error('Upload gambar ke uguu.se gagal: respons tidak berisi URL gambar.')
-  }
-  return url
-}
-
 let handler = async (m, { conn, text, usedPrefix, command, progress }) => {
   const prog = progress || m.progress || null
   const setStage = (stage, percent) => {
     try { prog?.update?.(stage, percent) } catch { /* progress tidak boleh menggagalkan fitur */ }
   }
-  let stage = 'Membaca media'
-  let tempFile = null
 
   try {
-    setStage(stage, 10)
+    setStage('Membaca media', 10)
     const media = await resolveCommandMediaInfo(m, conn)
     if (!media) {
       throw new Error(
@@ -67,34 +47,41 @@ let handler = async (m, { conn, text, usedPrefix, command, progress }) => {
 
     try { await m.react('🕒') } catch { /* reaksi opsional */ }
 
-    stage = 'Mengunduh media'
-    setStage(stage, 30)
+    setStage('Mengunduh media', 30)
     const mediaBuffer = await media.download()
     if (!mediaBuffer || !mediaBuffer.length) {
       throw new Error('Media tidak berhasil diunduh dari WhatsApp. Kirim ulang gambarnya lalu coba lagi.')
     }
 
     const [atas, bawah] = String(text || '').split('|').map(part => part.trim())
-    const ext = (mime.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '').slice(0, 8) || 'png'
-    const tempDir = path.join(os.tmpdir(), 'alvareth-bot')
-    fs.mkdirSync(tempDir, { recursive: true })
-    tempFile = path.join(tempDir, `smeme-${Date.now()}-${randomUUID()}.${ext}`)
-    fs.writeFileSync(tempFile, mediaBuffer)
 
-    stage = 'Membuat meme'
-    setStage(stage, 60)
-    const url = await uguu(tempFile)
+    setStage('Membuat meme (lokal)', 60)
+    let stickerSource = Buffer.from(mediaBuffer)
+    let mimeHint = mime
+    if (mime.startsWith('image/')) {
+      try {
+        stickerSource = await renderMemeImage(mediaBuffer, { top: atas, bottom: bawah })
+      } catch (error) {
+        throw new Error(shortError(error))
+      }
+      // Render menghasilkan PNG; tanpa teks buffer asli dikembalikan apa
+      // adanya, jadi mimeHint hanya diganti bila hasil benar-benar PNG.
+      if (stickerSource !== mediaBuffer &&
+          stickerSource.subarray(0, 4).toString('hex') === '89504e47') {
+        mimeHint = 'image/png'
+      }
+    }
+    // Media bukan gambar (mis. video): perilaku lama dipertahankan —
+    // stiker biasa dari media aslinya, tanpa teks meme, tetap lokal.
 
     let stiker
     try {
-      if (mime.startsWith('image/')) {
-        const memeUrl = `https://api.memegen.link/images/custom/${encodeURIComponent(atas || ' ')}/${encodeURIComponent(bawah || ' ')}.png?background=${encodeURIComponent(url)}`
-        stiker = await sticker(false, memeUrl, 'Alvareth Bot', 'ʙy ʟɪɢʜᴛ ᴠ')
-      } else {
-        // Perilaku lama untuk media bukan gambar (mis. video): stiker biasa
-        // dari media aslinya, tanpa teks meme.
-        stiker = await sticker(false, url, 'Alvareth Bot', 'ʙy ʟɪɢʜᴛ ᴠ')
-      }
+      stiker = await createStickerFromBuffer(stickerSource, {
+        mimeHint,
+        mediaType: media.type,
+        packname: 'Alvareth Bot',
+        author: 'ʙy ʟɪɢʜᴛ ᴠ'
+      })
     } catch (error) {
       throw new Error('Gagal membuat stiker meme: ' + shortError(error))
     }
@@ -102,16 +89,14 @@ let handler = async (m, { conn, text, usedPrefix, command, progress }) => {
       throw new Error('Gagal membuat stiker meme: hasil konversi kosong.')
     }
 
-    stage = 'Mengirim stiker'
-    setStage(stage, 90)
-    await conn.sendFile(m.chat, stiker, '', '', m, '')
+    setStage('Mengirim stiker', 90)
+    await conn.sendMessage(m.chat, {
+      sticker: stiker,
+      mimetype: 'image/webp'
+    })
   } catch (error) {
     try { prog?.fail?.(shortError(error)) } catch { /* abaikan */ }
     throw error
-  } finally {
-    if (tempFile) {
-      try { fs.rmSync(tempFile, { force: true }) } catch { /* sudah hilang tidak apa-apa */ }
-    }
   }
 }
 
