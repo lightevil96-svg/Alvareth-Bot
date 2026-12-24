@@ -20,11 +20,29 @@ import {
   buildTikTokCaptionCopyButton,
   buildTikTokVideoMenuButtons
 } from '../../lib/tiktok-workflow.js'
+import {
+  decideTikTokOutput,
+  shouldAcceptTikTokCandidate,
+  sortTikTokCandidates,
+  parseFrameRate
+} from '../../lib/tiktok-fastpath.js'
 
 const MAX_VIDEO_BYTES = 150 * 1024 * 1024
 const MAX_INLINE_VIDEO_BYTES = 50 * 1024 * 1024
 const MAX_TIKTOK_PHOTOS = 40
 const MAX_TIKTOK_PHOTO_BYTES = 120 * 1024 * 1024
+// Budget lunak untuk provider fallback (SaveAPI/embed/yt-dlp/watermark).
+// Jalur normal berhenti di kandidat TikWM pertama yang cukup bagus, jadi
+// fallback hanya berjalan bila hasil terbaik <480p atau semua gagal — dan
+// tidak boleh lagi memakan menit-menit seperti jalur lama.
+const FALLBACK_BUDGET_MS = 90 * 1000
+// Transcode hanya terjadi bila sumber memang tidak WA-aman. superfast +
+// crf 22 jauh lebih cepat dari veryfast/crf20 lama dengan kualitas yang
+// masih bagus untuk WA; threads dibatasi agar tidak oversubscribe CPU
+// Chromebook yang kecil (1,5 vCPU bersama).
+const TRANSCODE_PRESET = 'superfast'
+const TRANSCODE_CRF = '22'
+const TRANSCODE_THREADS = String(Math.max(2, Math.min(3, os.cpus().length || 2)))
 
 // Cache the original photo from a successful .tt render so the button doesn't
 // have to call TikWM again. Short TikTok URLs can fail on a second scrape.
@@ -319,8 +337,8 @@ function terminalProgress(label, percent, elapsedSeconds, etaSeconds, detail = '
   process.stdout.write('\r' + line + ' '.repeat(Math.max(0, 12)))
 }
 
-function runFfmpeg(args, { durationSeconds = 0, label = 'Konversi MP4' } = {}) {
-  setCurrentJobRange(65, 85, label)
+function runFfmpeg(args, { durationSeconds = 0, label = 'Konversi MP4', range = [65, 85] } = {}) {
+  setCurrentJobRange(range[0], range[1], label)
   return new Promise((resolve, reject) => {
     const startedAt = Date.now()
     const child = spawn('ffmpeg', [...args.slice(0, -1), '-progress', 'pipe:1', '-nostats', args[args.length - 1]], { stdio: ['ignore', 'pipe', 'pipe'] })
@@ -362,20 +380,57 @@ function runFfmpeg(args, { durationSeconds = 0, label = 'Konversi MP4' } = {}) {
   })
 }
 
+// MP4 faststart = box moov muncul sebelum mdat, sehingga WA bisa mulai
+// memutar sebelum file utuh terunduh. Cek murah dari header box saja.
+async function detectMp4Faststart(filePath) {
+  let handle
+  try {
+    handle = await fsp.open(filePath, 'r')
+    const header = Buffer.alloc(16)
+    let offset = 0
+    for (let i = 0; i < 64; i++) {
+      const { bytesRead } = await handle.read(header, 0, 16, offset)
+      if (bytesRead < 8) return false
+      let size = header.readUInt32BE(0)
+      const type = header.toString('ascii', 4, 8)
+      if (type === 'moov') return true
+      if (type === 'mdat') return false
+      if (size === 1) {
+        if (bytesRead < 16) return false
+        size = Number(header.readBigUInt64BE(8))
+      } else if (size === 0) {
+        return false
+      }
+      if (!Number.isFinite(size) || size < 8) return false
+      offset += size
+    }
+    return false
+  } catch {
+    return false
+  } finally {
+    await handle?.close().catch(() => {})
+  }
+}
+
 async function inspectVideoFile(filePath) {
+  updateCurrentJob({ stage: 'Memeriksa format video', percent: 62 })
   let output = ''
   let errorOutput = ''
   await new Promise((resolve, reject) => {
     const child = spawn('ffprobe', [
       '-v', 'error',
-      '-show_entries', 'format=duration,format_name:stream=codec_type,codec_name,width,height',
+      '-show_entries',
+      'format=duration,format_name,bit_rate:' +
+      'stream=codec_type,codec_name,width,height,pix_fmt,profile,level,' +
+      'avg_frame_rate,r_frame_rate,bit_rate,channels,channel_layout,sample_rate:' +
+      'stream_side_data=rotation:stream_tags=rotate',
       '-of', 'json', filePath
     ], { stdio: ['ignore', 'pipe', 'pipe'] })
     const timer = setTimeout(() => {
       child.kill('SIGKILL')
       reject(new Error('ffprobe timeout saat memeriksa file TikTok.'))
     }, 20000)
-    child.stdout.on('data', chunk => { output = (output + chunk.toString()).slice(-20000) })
+    child.stdout.on('data', chunk => { output = (output + chunk.toString()).slice(-40000) })
     child.stderr.on('data', chunk => { errorOutput = (errorOutput + chunk.toString()).slice(-3000) })
     child.once('error', error => { clearTimeout(timer); reject(error) })
     child.once('close', code => {
@@ -392,13 +447,26 @@ async function inspectVideoFile(filePath) {
     throw new Error('File provider bukan video utuh yang bisa diputar (stream video/durasi tidak ditemukan).')
   }
   const audio = (data.streams || []).find(stream => stream.codec_type === 'audio')
+  const rotationEntry = (video.side_data_list || []).find(entry => entry.rotation !== undefined)
+  const formatName = String(data.format?.format_name || '')
+  const isMp4 = /(^|,)mp4(,|$)|(^|,)mov(,|$)/.test(formatName)
   return {
     duration,
     width: Number(video.width),
     height: Number(video.height),
     codec: video.codec_name,
+    pixFmt: String(video.pix_fmt || ''),
+    profile: String(video.profile || ''),
+    level: Number(video.level) || null,
+    fps: parseFrameRate(video.avg_frame_rate) || parseFrameRate(video.r_frame_rate),
+    bitRate: Number(video.bit_rate) || Number(data.format?.bit_rate) || null,
+    rotation: Number(rotationEntry?.rotation ?? video.tags?.rotate) || 0,
     audioCodec: audio?.codec_name || null,
-    formatName: String(data.format?.format_name || '')
+    audioChannels: Number(audio?.channels) || 0,
+    audioChannelLayout: String(audio?.channel_layout || ''),
+    audioSampleRate: Number(audio?.sample_rate) || 0,
+    formatName,
+    faststart: isMp4 ? await detectMp4Faststart(filePath) : false
   }
 }
 
@@ -439,11 +507,11 @@ async function getMediaDuration(filePath) {
   })
 }
 
-async function downloadVideoFile(url, destination) {
+async function downloadVideoFile(url, destination, { timeoutMs = 60000 } = {}) {
   setCurrentJobRange(20, 60, 'Mengunduh video')
   const response = await axios.get(url, {
     responseType: 'stream',
-    timeout: 120000,
+    timeout: timeoutMs,
     maxRedirects: 5,
     maxContentLength: MAX_VIDEO_BYTES,
     maxBodyLength: MAX_VIDEO_BYTES,
@@ -502,9 +570,53 @@ async function downloadVideoFile(url, destination) {
   return info.size
 }
 
-// Always re-render TikTok sources with FFmpeg. This normalizes the container/codecs
-// and makes the selected output resolution deterministic without upscaling.
-async function normalizeVideoToMp4(input, output, knownInfo = null, targetResolution = null) {
+// Siapkan MP4 WhatsApp-aman secepat mungkin. Sumber TikTok umumnya sudah
+// h264/yuv420p/AAC dalam MP4: file seperti itu TIDAK dirender ulang —
+// dikirim apa adanya (copy, bila faststart) atau di-remux -c copy
+// +faststart (hitungan detik). Audio non-AAC/layout aneh hanya audionya
+// yang di-encode ulang. Transcode video penuh hanya untuk codec bukan
+// h264, pix_fmt bukan 420, dimensi ganjil, fps>60, rotasi, sisi >1920,
+// atau user meminta resolusi lain lewat menu kualitas.
+function audioEncodeArgs(sourceInfo) {
+  const channels = Number(sourceInfo?.audioChannels) || 0
+  return musicAudioArgs(channels)
+}
+
+// Normalisasi audio ke AAC stereo 48kHz. channelmap memetakan kanal
+// berdasarkan INDEKS, bukan nama layout: layout aneh seperti
+// "2 channels (SL+SR)" membuat aresample/pan/encoder AAC abort
+// ("Input channel layout ... is not supported"), channelmap lolos.
+function musicAudioArgs(channels) {
+  const map = Number(channels) >= 2 ? 'channelmap=0|1:stereo,' : 'channelmap=0|0:stereo,'
+  return [
+    '-af', map + 'aresample=48000:async=1:first_pts=0',
+    '-c:a', 'aac',
+    '-b:a', '128k',
+    '-ac', '2',
+    '-ar', '48000'
+  ]
+}
+
+async function probeAudioChannels(filePath) {
+  return new Promise(resolve => {
+    const child = spawn('ffprobe', [
+      '-v', 'error', '-select_streams', 'a:0',
+      '-show_entries', 'stream=channels',
+      '-of', 'default=noprint_wrappers=1:nokey=1', filePath
+    ], { stdio: ['ignore', 'pipe', 'ignore'] })
+    let output = ''
+    const timer = setTimeout(() => { child.kill('SIGKILL'); resolve(2) }, 10000)
+    child.stdout.on('data', chunk => { output += chunk.toString() })
+    child.once('error', () => { clearTimeout(timer); resolve(2) })
+    child.once('close', () => {
+      clearTimeout(timer)
+      const channels = Number(output.trim())
+      resolve(Number.isFinite(channels) && channels > 0 ? channels : 2)
+    })
+  })
+}
+
+async function normalizeVideoToMp4(input, output, knownInfo = null, targetResolution = null, { forceTranscode = false } = {}) {
   const sourceInfo = knownInfo || await inspectVideoFile(input)
   const nativeResolution = Math.floor(Math.min(sourceInfo.width, sourceInfo.height))
   const requestedResolution = Number(targetResolution) > 0
@@ -518,44 +630,133 @@ async function normalizeVideoToMp4(input, output, knownInfo = null, targetResolu
     )
   }
 
+  const decision = forceTranscode
+    ? { mode: 'transcode', reason: 'fallback setelah fast-path gagal verifikasi' }
+    : decideTikTokOutput(sourceInfo, requestedResolution === nativeResolution ? null : requestedResolution)
   const durationSeconds = sourceInfo.duration || await getMediaDuration(input)
-  const scaleFilter = getTikTokScaleFilter(sourceInfo.width, sourceInfo.height, requestedResolution)
-  await runFfmpeg([
-    '-hide_banner', '-loglevel', 'error', '-y',
-    '-i', input,
-    '-map', '0:v:0',
-    '-map', '0:a?',
-    '-vf', scaleFilter,
-    '-c:v', 'libx264',
-    '-preset', 'veryfast',
-    '-threads:v', '2',
-    '-crf', '20',
-    '-pix_fmt', 'yuv420p',
-    '-c:a', 'aac',
-    '-b:a', '128k',
-    '-movflags', '+faststart',
-    '-sn', '-dn',
-    output
-  ], { durationSeconds, label: 'Render ulang MP4 ' + requestedResolution + 'p' })
+  console.log(
+    '[TikTok] Keputusan output:', decision.mode, '-', decision.reason,
+    '(' + sourceInfo.codec + ' ' + sourceInfo.width + 'x' + sourceInfo.height +
+    (sourceInfo.pixFmt ? ' ' + sourceInfo.pixFmt : '') +
+    (sourceInfo.fps ? ' ' + Math.round(sourceInfo.fps) + 'fps' : '') +
+    ', audio ' + (sourceInfo.audioCodec || 'tidak ada') + ')'
+  )
 
-  const info = await fsp.stat(output)
-  if (info.size < 4096) throw new Error('Hasil render ulang MP4 tidak lengkap.')
-  if (info.size > MAX_VIDEO_BYTES) throw new Error('Hasil video melebihi batas pengiriman 150 MB.')
+  try {
+    if (decision.mode === 'copy') {
+      updateCurrentJob({ stage: 'Menyiapkan MP4 (tanpa render ulang)', percent: 85 })
+      const buffer = await fsp.readFile(input)
+      if (buffer.length < 4096 || buffer.length > MAX_VIDEO_BYTES) {
+        throw new Error('File MP4 sumber tidak valid atau melebihi batas 150 MB.')
+      }
+      await verifyFirstVideoFrame(input)
+      return {
+        buffer,
+        size: buffer.length,
+        mode: 'copy',
+        width: sourceInfo.width,
+        height: sourceInfo.height,
+        duration: sourceInfo.duration,
+        qualityResolution: requestedResolution
+      }
+    }
 
-  const buffer = await fsp.readFile(output)
-  if (!buffer.subarray(0, 32).includes(Buffer.from('ftyp'))) {
-    throw new Error('Struktur kontainer hasil render bukan MP4.')
-  }
-  const outputInfo = await inspectVideoFile(output)
-  await verifyFirstVideoFrame(output)
-  return {
-    buffer,
-    size: info.size,
-    mode: 'transcode',
-    width: outputInfo.width,
-    height: outputInfo.height,
-    duration: outputInfo.duration,
-    qualityResolution: requestedResolution
+    const baseArgs = [
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-i', input,
+      '-map', '0:v:0',
+      '-map', '0:a?'
+    ]
+    let modeArgs
+    let label
+    if (decision.mode === 'remux') {
+      label = 'Menyiapkan MP4 (tanpa render ulang)'
+      modeArgs = ['-c', 'copy']
+    } else if (decision.mode === 'transcode-audio') {
+      label = 'Menyiapkan MP4 (tanpa render ulang)'
+      modeArgs = ['-c:v', 'copy', ...audioEncodeArgs(sourceInfo)]
+    } else {
+      label = 'Render ulang MP4 ' + requestedResolution + 'p'
+      const longSide = Math.max(sourceInfo.width, sourceInfo.height)
+      const shortSide = Math.min(sourceInfo.width, sourceInfo.height)
+      // Batasi sisi terpanjang 1920 tanpa upscale: target efektif adalah
+      // sisi pendek terbesar yang masih membuat sisi panjang <=1920.
+      const cappedShortSide = longSide > 1920
+        ? Math.max(2, Math.floor(shortSide * 1920 / longSide / 2) * 2)
+        : shortSide
+      const effectiveResolution = Math.min(requestedResolution, cappedShortSide)
+      const needsScale = effectiveResolution !== shortSide ||
+        sourceInfo.width % 2 !== 0 || sourceInfo.height % 2 !== 0
+      const filters = []
+      if (needsScale) filters.push(getTikTokScaleFilter(sourceInfo.width, sourceInfo.height, effectiveResolution))
+      else filters.push('setsar=1', 'format=yuv420p')
+      if (sourceInfo.fps > 60.5) filters.push('fps=60')
+      const outLong = Math.round(longSide * effectiveResolution / shortSide)
+      const levelArgs = (outLong <= 1280 || (outLong <= 1920 && (sourceInfo.fps || 30) <= 30.5))
+        ? ['-level:v', '4.1']
+        : []
+      modeArgs = [
+        '-vf', filters.join(','),
+        '-c:v', 'libx264',
+        '-preset', TRANSCODE_PRESET,
+        '-threads:v', TRANSCODE_THREADS,
+        '-crf', TRANSCODE_CRF,
+        '-profile:v', 'high',
+        ...levelArgs,
+        '-pix_fmt', 'yuv420p',
+        ...(sourceInfo.audioCodec ? audioEncodeArgs(sourceInfo) : ['-an'])
+      ]
+    }
+
+    await runFfmpeg([
+      ...baseArgs,
+      ...modeArgs,
+      '-movflags', '+faststart',
+      '-sn', '-dn',
+      output
+    ], { durationSeconds, label })
+
+    const info = await fsp.stat(output)
+    if (info.size < 4096) throw new Error('Hasil penyiapan MP4 tidak lengkap.')
+    if (info.size > MAX_VIDEO_BYTES) throw new Error('Hasil video melebihi batas pengiriman 150 MB.')
+
+    const buffer = await fsp.readFile(output)
+    if (!buffer.subarray(0, 32).includes(Buffer.from('ftyp'))) {
+      throw new Error('Struktur kontainer hasil bukan MP4.')
+    }
+    // Verifikasi hasil akhir sebelum dikirim ke WA: h264 + yuv420p +
+    // audio AAC/tidak ada + frame awal bisa didekode. Fast-path yang
+    // gagal verifikasi jatuh ke transcode penuh sekali, bukan gagal total.
+    const outputInfo = await inspectVideoFile(output)
+    const outputPix = String(outputInfo.pixFmt || '').toLowerCase()
+    if (outputInfo.codec !== 'h264' ||
+        (outputPix && outputPix !== 'yuv420p' && outputPix !== 'yuvj420p') ||
+        (outputInfo.audioCodec && outputInfo.audioCodec !== 'aac')) {
+      throw new Error(
+        'Hasil MP4 belum aman untuk WhatsApp (' + outputInfo.codec + '/' +
+        (outputPix || '?') + '/audio ' + (outputInfo.audioCodec || 'tidak ada') + ').'
+      )
+    }
+    await verifyFirstVideoFrame(output)
+    return {
+      buffer,
+      size: info.size,
+      mode: decision.mode,
+      width: outputInfo.width,
+      height: outputInfo.height,
+      duration: outputInfo.duration,
+      qualityResolution: requestedResolution
+    }
+  } catch (error) {
+    if (decision.mode !== 'transcode' && !forceTranscode && !isDiskFullError(error)) {
+      console.warn(
+        '[TikTok] Fast-path ' + decision.mode + ' gagal (' +
+        String(error?.message || error).slice(0, 300) +
+        '); fallback render ulang penuh sekali.'
+      )
+      return normalizeVideoToMp4(input, output, sourceInfo, targetResolution, { forceTranscode: true })
+    }
+    throw error
   }
 }
 
@@ -574,6 +775,44 @@ async function downloadToBuffer(url, maxBytes = MAX_VIDEO_BYTES) {
   reportCurrentJobFraction(1, 'Mengunduh media')
   return buffer
 }
+
+// Unduh banyak file dengan konkurensi terbatas, urutan hasil dipertahankan.
+async function mapWithConcurrency(items, limit, worker) {
+  const results = new Array(items.length)
+  let nextIndex = 0
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (nextIndex < items.length) {
+      const index = nextIndex++
+      results[index] = await worker(items[index], index)
+    }
+  })
+  await Promise.all(runners)
+  return results
+}
+
+// Pre-scale foto ke kanvas video 720x1280 sekali dengan sharp. Tanpa ini
+// filter scale+pad FFmpeg berjalan di SETIAP frame (30fps) selama render.
+// Mengembalikan true bila berhasil; false = pakai file asli + filter lama.
+async function prescalePhotoForVideo(inputPath, outputPath) {
+  try {
+    const { default: sharp } = await import('sharp')
+    await sharp(inputPath)
+      .rotate()
+      .resize(720, 1280, { fit: 'contain', background: { r: 0, g: 0, b: 0 } })
+      .jpeg({ quality: 90 })
+      .toFile(outputPath)
+    return true
+  } catch (error) {
+    console.warn('[TikTok] Pre-scale foto gagal, memakai filter FFmpeg:', error?.message || error)
+    return false
+  }
+}
+
+const PHOTO_VIDEO_FILTER = 'scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p'
+const PRESCALED_VIDEO_FILTER = 'setsar=1,fps=30,format=yuv420p'
+// Audio musik asli memakai musicAudioArgs(kanal) yang sama: normalisasi
+// channelmap ke stereo 48kHz agar layout aneh tidak membuat encoder AAC
+// abort (kasus SL+SR pada fallback watermark).
 
 async function renderTikTokLivePhotoWithMusic(liveVideoUrl, audioUrl, outputPath) {
   if (!/^https?:\/\//i.test(String(liveVideoUrl || ''))) {
@@ -607,26 +846,60 @@ async function renderTikTokLivePhotoWithMusic(liveVideoUrl, audioUrl, outputPath
       }
     }
 
-    const args = [
-      '-hide_banner', '-loglevel', 'error', '-y',
-      '-stream_loop', '-1', '-i', liveVideoPath
-    ]
-    if (hasAudio) args.push('-i', audioPath)
-    args.push(
-      '-t', String(duration),
-      '-map', '0:v:0',
-      ...(hasAudio ? ['-map', '1:a:0'] : []),
-      '-vf', 'scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p',
-      '-c:v', 'libx264',
-      '-preset', 'veryfast',
-      '-threads:v', '2',
-      '-crf', '22',
-      '-pix_fmt', 'yuv420p',
-      ...(hasAudio ? ['-c:a', 'aac', '-b:a', '128k', '-shortest'] : ['-an']),
-      '-movflags', '+faststart',
-      outputPath
-    )
-    await runFfmpeg(args, { durationSeconds: duration, label: 'Render Live Photo + musik' })
+    // Fast-path: klip live yang sudah h264 WA-aman dan tidak perlu di-loop
+    // (durasi target <= durasi klip) cukup di-remux copy + audio AAC,
+    // tanpa re-encode video. Loop sampai musik selesai tetap transcode.
+    const audioChannels = hasAudio ? await probeAudioChannels(audioPath) : 0
+    const videoDecision = decideTikTokOutput({ ...liveInfo, audioCodec: null }, null)
+    const needsLoop = duration > liveInfo.duration + 0.5
+    let renderedFast = false
+    if (!needsLoop && videoDecision.mode !== 'transcode') {
+      try {
+        const fastArgs = [
+          '-hide_banner', '-loglevel', 'error', '-y',
+          '-i', liveVideoPath
+        ]
+        if (hasAudio) fastArgs.push('-i', audioPath)
+        fastArgs.push(
+          '-t', String(duration),
+          '-map', '0:v:0',
+          ...(hasAudio ? ['-map', '1:a:0'] : []),
+          '-c:v', 'copy',
+          ...(hasAudio ? [...musicAudioArgs(audioChannels), '-shortest'] : ['-an']),
+          '-movflags', '+faststart',
+          outputPath
+        )
+        await runFfmpeg(fastArgs, {
+          durationSeconds: duration,
+          label: 'Menyiapkan Live Photo (tanpa render ulang)'
+        })
+        renderedFast = true
+      } catch (error) {
+        console.warn('[TikTok] Remux Live Photo gagal, fallback render:', error?.message || error)
+      }
+    }
+    if (!renderedFast) {
+      const args = [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-stream_loop', '-1', '-i', liveVideoPath
+      ]
+      if (hasAudio) args.push('-i', audioPath)
+      args.push(
+        '-t', String(duration),
+        '-map', '0:v:0',
+        ...(hasAudio ? ['-map', '1:a:0'] : []),
+        '-vf', PHOTO_VIDEO_FILTER,
+        '-c:v', 'libx264',
+        '-preset', TRANSCODE_PRESET,
+        '-threads:v', TRANSCODE_THREADS,
+        '-crf', TRANSCODE_CRF,
+        '-pix_fmt', 'yuv420p',
+        ...(hasAudio ? [...musicAudioArgs(audioChannels), '-shortest'] : ['-an']),
+        '-movflags', '+faststart',
+        outputPath
+      )
+      await runFfmpeg(args, { durationSeconds: duration, label: 'Render Live Photo + musik' })
+    }
     const info = await fsp.stat(outputPath)
     if (info.size < 4096 || info.size > MAX_VIDEO_BYTES) {
       throw new Error('Hasil video Live Photo tidak valid atau melebihi batas 150 MB.')
@@ -657,35 +930,49 @@ async function renderTikTokPhotoSlideshow(images, audioUrl, slideDurations, outp
   let hasAudio = false
 
   try {
-    for (let index = 0; index < images.length; index++) {
-      const imageUrl = images[index]
+    // Foto diunduh paralel terbatas (4 sekaligus) dan audio berjalan
+    // bersamaan; jalur lama mengunduh satu-satu secara serial.
+    const audioPromise = audioUrl
+      ? downloadToBuffer(audioUrl, 30 * 1024 * 1024)
+          .then(async audioBuffer => {
+            await fsp.writeFile(audioPath, audioBuffer)
+            return (await getMediaDuration(audioPath)) > 0
+          })
+          .catch(error => {
+            console.warn('[TikTok] Audio asli slideshow tidak bisa diambil; render dilanjutkan tanpa musik:', error?.message || error)
+            return false
+          })
+      : Promise.resolve(false)
+
+    const downloaded = await mapWithConcurrency(images, 4, async (imageUrl, index) => {
       if (!/^https?:\/\//i.test(String(imageUrl || ''))) throw new Error('URL foto ke-' + (index + 1) + ' tidak valid.')
       const imageBuffer = await downloadToBuffer(imageUrl, 20 * 1024 * 1024)
-      totalImageBytes += imageBuffer.length
-      if (totalImageBytes > MAX_TIKTOK_PHOTO_BYTES) {
-        throw new Error('Total ukuran foto melebihi batas aman 120 MB. Pilih foto lebih sedikit atau gunakan pengambilan foto biasa.')
-      }
-      const imagePath = path.join(tempDir, 'slide-' + String(index + 1).padStart(2, '0') + '.img')
-      await fsp.writeFile(imagePath, imageBuffer)
-      const detected = await fileTypeFromFile(imagePath)
+      const rawPath = path.join(tempDir, 'slide-' + String(index + 1).padStart(2, '0') + '.img')
+      await fsp.writeFile(rawPath, imageBuffer)
+      const detected = await fileTypeFromFile(rawPath)
       if (!detected?.mime?.startsWith('image/')) {
         throw new Error('File foto ke-' + (index + 1) + ' bukan gambar yang valid.')
       }
-      imagePaths.push(imagePath)
-    }
-
-    if (audioUrl) {
-      try {
-        const audioBuffer = await downloadToBuffer(audioUrl, 30 * 1024 * 1024)
-        await fsp.writeFile(audioPath, audioBuffer)
-        hasAudio = (await getMediaDuration(audioPath)) > 0
-        if (!hasAudio) console.warn('[TikTok] Audio slideshow tidak terbaca; render dilanjutkan tanpa musik.')
-      } catch (error) {
-        console.warn('[TikTok] Audio asli slideshow tidak bisa diambil; render dilanjutkan tanpa musik:', error?.message || error)
-        hasAudio = false
+      // Pre-scale sekali ke 720x1280; render tinggal encode frame identik.
+      const scaledPath = path.join(tempDir, 'slide-' + String(index + 1).padStart(2, '0') + '-720.jpg')
+      const prescaled = await prescalePhotoForVideo(rawPath, scaledPath)
+      return {
+        path: prescaled ? scaledPath : rawPath,
+        prescaled,
+        bytes: imageBuffer.length
       }
+    })
+    totalImageBytes = downloaded.reduce((sum, item) => sum + item.bytes, 0)
+    if (totalImageBytes > MAX_TIKTOK_PHOTO_BYTES) {
+      throw new Error('Total ukuran foto melebihi batas aman 120 MB. Pilih foto lebih sedikit atau gunakan pengambilan foto biasa.')
     }
+    for (const item of downloaded) imagePaths.push(item.path)
+    const prescaledFlags = downloaded.map(item => item.prescaled)
 
+    hasAudio = await audioPromise
+    if (audioUrl && !hasAudio) console.warn('[TikTok] Audio slideshow tidak terbaca; render dilanjutkan tanpa musik.')
+
+    const audioChannels = hasAudio ? await probeAudioChannels(audioPath) : 0
     const args = ['-hide_banner', '-loglevel', 'error', '-y']
     for (let index = 0; index < imagePaths.length; index++) {
       args.push('-loop', '1', '-framerate', '30', '-t', String(durations[index]), '-i', imagePaths[index])
@@ -693,8 +980,9 @@ async function renderTikTokPhotoSlideshow(images, audioUrl, slideDurations, outp
     if (hasAudio) args.push('-stream_loop', '-1', '-i', audioPath)
 
     const filterParts = imagePaths.map((_, index) =>
-      '[' + index + ':v]scale=720:1280:force_original_aspect_ratio=decrease,' +
-      'pad=720:1280:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v' + index + ']'
+      '[' + index + ':v]' +
+      (prescaledFlags[index] ? PRESCALED_VIDEO_FILTER : PHOTO_VIDEO_FILTER) +
+      '[v' + index + ']'
     )
     filterParts.push(
       imagePaths.map((_, index) => '[v' + index + ']').join('') +
@@ -706,11 +994,12 @@ async function renderTikTokPhotoSlideshow(images, audioUrl, slideDurations, outp
       ...(hasAudio ? ['-map', String(images.length) + ':a:0'] : []),
       '-t', String(totalDuration),
       '-c:v', 'libx264',
-      '-preset', 'veryfast',
-      '-threads:v', '2',
+      '-preset', TRANSCODE_PRESET,
+      '-tune', 'stillimage',
+      '-threads:v', TRANSCODE_THREADS,
       '-crf', '23',
       '-pix_fmt', 'yuv420p',
-      ...(hasAudio ? ['-c:a', 'aac', '-b:a', '128k', '-shortest'] : ['-an']),
+      ...(hasAudio ? [...musicAudioArgs(audioChannels), '-shortest'] : ['-an']),
       '-movflags', '+faststart',
       outputPath
     )
@@ -806,25 +1095,32 @@ async function renderTikTokStillPhotoVideo(imageUrl, audioUrl, outputPath, reque
   let duration = 0
 
   try {
+    // Foto dan audio diunduh bersamaan, bukan serial.
+    const audioPromise = audioUrl
+      ? downloadToBuffer(audioUrl, 30 * 1024 * 1024)
+          .then(async audioBuffer => {
+            await fsp.writeFile(audioPath, audioBuffer)
+            return getMediaDuration(audioPath)
+          })
+          .catch(error => {
+            console.warn('[TikTok] Gagal mengambil musik asli foto diam:', error?.message || error)
+            return 0
+          })
+      : Promise.resolve(0)
     const imageBuffer = await downloadToBuffer(imageUrl, 20 * 1024 * 1024)
     await fsp.writeFile(imagePath, imageBuffer)
     const detected = await fileTypeFromFile(imagePath)
     if (!detected?.mime?.startsWith('image/')) {
       throw new Error('File foto TikTok bukan gambar yang valid.')
     }
+    const scaledPath = path.join(tempDir, 'still-photo-720.jpg')
+    const prescaled = await prescalePhotoForVideo(imagePath, scaledPath)
+    const renderImagePath = prescaled ? scaledPath : imagePath
 
-    if (audioUrl) {
-      try {
-        const audioBuffer = await downloadToBuffer(audioUrl, 30 * 1024 * 1024)
-        await fsp.writeFile(audioPath, audioBuffer)
-        const audioDuration = await getMediaDuration(audioPath)
-        if (audioDuration > 0) {
-          hasAudio = true
-          duration = Math.min(audioDuration, 60)
-        }
-      } catch (error) {
-        console.warn('[TikTok] Gagal mengambil musik asli foto diam:', error?.message || error)
-      }
+    const audioDuration = await audioPromise
+    if (audioDuration > 0) {
+      hasAudio = true
+      duration = Math.min(audioDuration, 60)
     }
     if (!duration) {
       const requested = Number(requestedDurationSeconds)
@@ -833,9 +1129,10 @@ async function renderTikTokStillPhotoVideo(imageUrl, audioUrl, outputPath, reque
         : 5
     }
 
+    const audioChannels = hasAudio ? await probeAudioChannels(audioPath) : 0
     const args = [
       '-hide_banner', '-loglevel', 'error', '-y',
-      '-loop', '1', '-framerate', '30', '-t', String(duration), '-i', imagePath
+      '-loop', '1', '-framerate', '30', '-t', String(duration), '-i', renderImagePath
     ]
     if (hasAudio) args.push('-i', audioPath)
     args.push(
@@ -843,13 +1140,14 @@ async function renderTikTokStillPhotoVideo(imageUrl, audioUrl, outputPath, reque
       ...(hasAudio ? ['-map', '1:a:0'] : []),
       // No zoompan / Ken Burns / pan: the still image is only scaled and
       // padded to 720x1280 and held as-is, so every frame is identical.
-      '-vf', 'scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p',
+      '-vf', prescaled ? PRESCALED_VIDEO_FILTER : PHOTO_VIDEO_FILTER,
       '-c:v', 'libx264',
-      '-preset', 'veryfast',
-      '-threads:v', '2',
-      '-crf', '22',
+      '-preset', TRANSCODE_PRESET,
+      '-tune', 'stillimage',
+      '-threads:v', TRANSCODE_THREADS,
+      '-crf', '23',
       '-pix_fmt', 'yuv420p',
-      ...(hasAudio ? ['-c:a', 'aac', '-b:a', '128k', '-shortest'] : ['-an']),
+      ...(hasAudio ? [...musicAudioArgs(audioChannels), '-shortest'] : ['-an']),
       '-movflags', '+faststart',
       outputPath
     )
@@ -1278,7 +1576,7 @@ async function getTikTokEmbedMediaUrl(sourceUrl, fallbackVideoId = '') {
   const id = getTikTokVideoId(sourceUrl) || String(fallbackVideoId || '').match(/\d{15,25}/)?.[0] || ''
   if (!id) throw new Error('ID video TikTok tidak bisa diambil dari tautan yang sudah di-resolve.')
   const response = await axios.get('https://www.tiktok.com/embed/v2/' + encodeURIComponent(id), {
-    timeout: 20000,
+    timeout: 12000,
     maxRedirects: 5,
     maxContentLength: 5 * 1024 * 1024,
     headers: {
@@ -1302,16 +1600,25 @@ async function getTikTokEmbedMediaUrl(sourceUrl, fallbackVideoId = '') {
   throw new Error('Halaman embed TikTok tidak mengandung URL CDN video yang dapat dipakai.')
 }
 
-async function prepareFromTikTokEmbed(sourceUrl, tempDir, videoId = '', targetResolution = null) {
-  const mediaUrl = await getTikTokEmbedMediaUrl(sourceUrl, videoId)
-  const sourcePath = path.join(tempDir, 'embed-source.bin')
-  const outputPath = path.join(tempDir, 'embed-fallback.mp4')
-  await downloadVideoFile(mediaUrl, sourcePath)
+// Probe satu sumber: unduh + ffprobe + frame awal, TANPA render. Render/
+// remux hanya dilakukan sekali pada sumber terpilih di akhir, bukan pada
+// setiap kandidat seperti jalur lama.
+async function probeTikTokSource(url, tempDir, tag, { timeoutMs = 60000 } = {}) {
+  const freeBytes = await availableDiskBytes(tempDir)
+  if (freeBytes < 32 * 1024 * 1024) {
+    throw new Error('Ruang disk sementara tersisa kurang dari 32 MB. Kosongkan disk atau atur ALVARETH_TIKTOK_TMPDIR ke lokasi yang memiliki ruang lebih besar.')
+  }
+  const sourcePath = path.join(tempDir, tag + '.bin')
+  await downloadVideoFile(url, sourcePath, { timeoutMs })
+  updateCurrentJob({ stage: 'Memeriksa format video', percent: 62 })
   const sourceInfo = await inspectVideoFile(sourcePath)
   await verifyFirstVideoFrame(sourcePath)
-  console.log('[TikTok] Sumber embed terverifikasi:', sourceInfo.codec, sourceInfo.width + 'x' + sourceInfo.height, formatDuration(sourceInfo.duration))
-  const normalized = await normalizeVideoToMp4(sourcePath, outputPath, sourceInfo, targetResolution)
-  return { ...normalized, sourceInfo }
+  console.log(
+    '[TikTok] Sumber terverifikasi:', sourceInfo.codec,
+    sourceInfo.width + 'x' + sourceInfo.height,
+    sourceInfo.pixFmt || '', formatDuration(sourceInfo.duration)
+  )
+  return { path: sourcePath, sourceInfo }
 }
 
 async function getSaveApiTikTokCandidates(sourceUrl) {
@@ -1320,7 +1627,7 @@ async function getSaveApiTikTokCandidates(sourceUrl) {
 
   const response = await axios.get('https://api.saveapi.org/v1/download', {
     params: { url: sourceUrl },
-    timeout: 25000,
+    timeout: 15000,
     maxRedirects: 3,
     maxContentLength: 1024 * 1024,
     headers: {
@@ -1363,123 +1670,102 @@ async function getSaveApiTikTokCandidates(sourceUrl) {
 }
 
 async function prepareBestTikTokVideo(res, sourceUrl = '', targetResolution = null) {
-  // A provider label such as "HD" is not proof that its file is the best
-  // rendition. Download and inspect every available non-watermarked source,
-  // then keep the highest verified output instead of returning the first one.
-  const allCandidates = Array.isArray(res.videoCandidates) && res.videoCandidates.length
-    ? res.videoCandidates
-    : (res.video ? [{ label: 'video tersedia', url: res.video }] : [])
+  // Strategi cepat: probe kandidat TikWM (HD dulu) dan BERHENTI pada
+  // kandidat pertama yang cukup bagus (>=720p WA-aman, atau memenuhi
+  // target kualitas user). Provider lain (SaveAPI/embed/yt-dlp) hanya
+  // fallback bila semua TikWM gagal atau hasil terbaik <480p, dengan
+  // budget total lunak 90 detik. Watermark pilihan terakhir.
+  const allCandidates = sortTikTokCandidates(
+    Array.isArray(res.videoCandidates) && res.videoCandidates.length
+      ? res.videoCandidates
+      : (res.video ? [{ label: 'video tersedia', url: res.video }] : [])
+  )
   const candidates = allCandidates.filter(candidate =>
     !/watermark/i.test(String(candidate?.label || ''))
   )
   const watermarkCandidate = allCandidates.find(candidate =>
     /watermark/i.test(String(candidate?.label || ''))
   )
-  if (!candidates.length && !watermarkCandidate?.url && !sourceUrl) throw new Error('Provider tidak menyediakan URL video yang dapat diunduh.')
+  if (!candidates.length && !watermarkCandidate?.url && !sourceUrl) {
+    throw new Error('Provider tidak menyediakan URL video yang dapat diunduh.')
+  }
 
   const tempDir = await createTikTokTempDir('video')
   const errors = []
-  let bestPrepared = null
+  const startedAt = Date.now()
+  const fallbackDeadline = startedAt + FALLBACK_BUDGET_MS
+  const remainingBudgetMs = () => Math.max(0, fallbackDeadline - Date.now())
+  let bestSource = null
+  let ytDlpCleanup = null
 
-  const considerPrepared = (prepared, label) => {
-    if (!bestPrepared || compareTikTokResolution(prepared, bestPrepared) > 0) {
-      bestPrepared = prepared
-      console.log(
-        '[TikTok] Sumber kualitas terbaik sementara:',
-        label,
-        prepared.width + 'x' + prepared.height
-      )
+  const shortSideOf = source => Math.min(source.sourceInfo.width, source.sourceInfo.height)
+  const considerSource = async (source, label) => {
+    const entry = { ...source, label }
+    if (!bestSource || compareTikTokResolution(entry.sourceInfo, bestSource.sourceInfo) > 0) {
+      if (bestSource?.path && bestSource.path !== entry.path) {
+        await fsp.rm(bestSource.path, { force: true }).catch(() => {})
+      }
+      bestSource = entry
+      console.log('[TikTok] Sumber terbaik sementara:', label, entry.sourceInfo.width + 'x' + entry.sourceInfo.height)
       return true
     }
-    console.log(
-      '[TikTok] Varian ' + label + ' (' + prepared.width + 'x' + prepared.height +
-      ') tidak lebih tinggi daripada sumber terbaik ' +
-      bestPrepared.width + 'x' + bestPrepared.height + '.'
-    )
+    await fsp.rm(entry.path, { force: true }).catch(() => {})
     return false
+  }
+  const prepareBest = async () => {
+    const outputPath = path.join(tempDir, 'alvareth-tiktok-final.mp4')
+    const native = shortSideOf(bestSource)
+    // Target di atas resolusi sumber tidak bisa dipenuhi provider mana pun
+    // yang tersisa; kirim native tertinggi daripada gagal total.
+    const effectiveTarget = targetResolution && targetResolution <= native
+      ? targetResolution
+      : null
+    const prepared = await normalizeVideoToMp4(
+      bestSource.path, outputPath, bestSource.sourceInfo, effectiveTarget
+    )
+    console.log(
+      '[TikTok] Mengirim', prepared.width + 'x' + prepared.height,
+      'mode', prepared.mode, '(' + bestSource.label + ')',
+      'dalam', Math.round((Date.now() - startedAt) / 1000), 'detik'
+    )
+    return { ...prepared, quality: bestSource.label, sourceInfo: bestSource.sourceInfo }
+  }
+  const bestIsEnough = () => {
+    if (!bestSource) return false
+    if (targetResolution) return shortSideOf(bestSource) >= targetResolution
+    return shortSideOf(bestSource) >= 480
   }
 
   try {
-    // Inspect every TikWM rendition. "HD" and "Standard" are provider labels;
-    // the actual ffprobe dimensions decide which one wins.
     for (let i = 0; i < candidates.length; i++) {
       const candidate = candidates[i]
-      if (!candidate?.url || !/^https?:\/\//i.test(candidate.url)) continue
-      const sourcePath = path.join(tempDir, 'source-' + i + '.bin')
-      const outputPath = path.join(tempDir, 'alvareth-tiktok-' + i + '.mp4')
-
       try {
-        const freeBytes = await availableDiskBytes(tempDir)
-        if (freeBytes < 32 * 1024 * 1024) {
-          throw new Error('Ruang disk sementara tersisa kurang dari 32 MB. Kosongkan disk TokoPanel atau atur ALVARETH_TIKTOK_TMPDIR ke lokasi yang memiliki ruang lebih besar.')
-        }
         console.log('\n[TikTok] Memeriksa varian ' + (candidate.label || ('#' + (i + 1))) + '...')
-        await downloadVideoFile(candidate.url, sourcePath)
-        const sourceInfo = await inspectVideoFile(sourcePath)
-        console.log('[TikTok] Sumber terverifikasi:', sourceInfo.codec, sourceInfo.width + 'x' + sourceInfo.height, formatDuration(sourceInfo.duration))
-        await verifyFirstVideoFrame(sourcePath)
-        const normalized = await normalizeVideoToMp4(sourcePath, outputPath, sourceInfo, targetResolution)
-        considerPrepared({
-          ...normalized,
-          quality: candidate.label || 'provider',
-          sourceInfo
-        }, candidate.label || ('provider #' + (i + 1)))
+        const probed = await probeTikTokSource(candidate.url, tempDir, 'source-' + i)
+        const hasMore = i < candidates.length - 1
+        if (shouldAcceptTikTokCandidate(probed.sourceInfo, {
+          targetResolution,
+          hasMoreCandidates: hasMore
+        })) {
+          await considerSource(probed, candidate.label || 'provider')
+          return await prepareBest()
+        }
+        await considerSource(probed, candidate.label || 'provider')
+        // Kandidat pertama <720p: satu probe berikutnya boleh, setelah itu
+        // hasil >=480p langsung dipakai tanpa provider lain.
+        if (bestIsEnough() && i >= 1) return await prepareBest()
       } catch (error) {
-        const detail = (error?.message || String(error)).slice(0, 500)
         errors.push((candidate.label || ('varian #' + (i + 1))) + ': ' + formatTikTokError(error))
-        console.warn('[TikTok] Varian gagal; file parsial dibuang:', errors[errors.length - 1], '| detail:', detail)
+        console.warn('[TikTok] Varian gagal:', errors[errors.length - 1])
         if (isDiskFullError(error)) {
-          throw new Error('Penyimpanan server penuh saat mengunduh/merender TikTok (ENOSPC). Percobaan lain dihentikan agar disk tidak makin penuh. Bersihkan file sementara lama atau atur ALVARETH_TIKTOK_TMPDIR ke direktori dengan ruang kosong.')
-        }
-      } finally {
-        await Promise.all([
-          fsp.rm(sourcePath, { force: true }).catch(() => {}),
-          fsp.rm(outputPath, { force: true }).catch(() => {})
-        ])
-      }
-    }
-
-    // If configured, compare SaveAPI renditions even when TikWM succeeded.
-    // A successful low-resolution provider response must not hide a better file.
-    if (process.env.SAVEAPI_KEY && sourceUrl && /^https?:\/\//i.test(sourceUrl)) {
-      try {
-        console.log('[TikTok] Membandingkan resolusi dari resolver SaveAPI...')
-        const saveCandidates = await getSaveApiTikTokCandidates(sourceUrl)
-        for (let i = 0; i < saveCandidates.length; i++) {
-          const candidate = saveCandidates[i]
-          const sourcePath = path.join(tempDir, 'saveapi-source-' + i + '.bin')
-          const outputPath = path.join(tempDir, 'saveapi-fallback-' + i + '.mp4')
-          try {
-            await downloadVideoFile(candidate.url, sourcePath)
-            const sourceInfo = await inspectVideoFile(sourcePath)
-            await verifyFirstVideoFrame(sourcePath)
-            const normalized = await normalizeVideoToMp4(sourcePath, outputPath, sourceInfo, targetResolution)
-            considerPrepared({
-              ...normalized,
-              quality: 'SaveAPI ' + sourceInfo.width + 'x' + sourceInfo.height,
-              sourceInfo
-            }, 'SaveAPI ' + sourceInfo.width + 'x' + sourceInfo.height)
-          } catch (error) {
-            errors.push(candidate.label + ': ' + formatTikTokError(error))
-            if (isDiskFullError(error)) throw error
-          } finally {
-            await Promise.all([
-              fsp.rm(sourcePath, { force: true }).catch(() => {}),
-              fsp.rm(outputPath, { force: true }).catch(() => {})
-            ])
-          }
-        }
-        if (!saveCandidates.length) errors.push('SaveAPI: tidak ada varian video langsung pada respons.')
-      } catch (error) {
-        errors.push('SaveAPI: ' + formatTikTokError(error))
-        console.warn('[TikTok] SaveAPI comparison failed:', error?.stack || error)
-        if (isDiskFullError(error)) {
-          throw new Error('Disk server penuh saat pemeriksaan SaveAPI TikTok. Bersihkan penyimpanan atau atur ALVARETH_TIKTOK_TMPDIR ke lokasi lain.')
+          throw new Error('Penyimpanan server penuh saat mengunduh TikTok (ENOSPC). Percobaan lain dihentikan agar disk tidak makin penuh. Bersihkan file sementara lama atau atur ALVARETH_TIKTOK_TMPDIR ke direktori dengan ruang kosong.')
         }
       }
     }
+    if (bestIsEnough()) return await prepareBest()
 
-    // Confirm the media type before asking other extractors for another rendition.
+    // Konfirmasi tipe media sebelum meminta extractor lain: postingan foto
+    // tidak boleh diproses sebagai video.
     const photoPage = await getTikTokPhotoPost(sourceUrl).catch(error => {
       console.warn('[TikTok] Pengecekan metadata foto langsung gagal:', error?.response?.status || error?.message || error)
       return null
@@ -1492,102 +1778,105 @@ async function prepareBestTikTokVideo(res, sourceUrl = '', targetResolution = nu
       throw photoError
     }
 
-    // Compare the official TikTok embed rendition even when a provider file
-    // already works; it can expose a higher-quality signed CDN stream.
-    if (sourceUrl && /^https?:\/\//i.test(sourceUrl)) {
+    const fallbackWorthTrying = () => !bestIsEnough() && remainingBudgetMs() > 5000
+
+    if (fallbackWorthTrying() && process.env.SAVEAPI_KEY && sourceUrl && /^https?:\/\//i.test(sourceUrl)) {
       try {
-        console.log('[TikTok] Membandingkan kualitas dari TikTok Embed resmi...')
-        const normalized = await prepareFromTikTokEmbed(sourceUrl, tempDir, res?.videoId, targetResolution)
-        considerPrepared({
-          ...normalized,
-          quality: 'TikTok embed fallback'
-        }, 'TikTok Embed')
+        console.log('[TikTok] Hasil TikWM belum cukup; mencoba resolver SaveAPI...')
+        const saveCandidates = (await getSaveApiTikTokCandidates(sourceUrl)).slice(0, 2)
+        for (let i = 0; i < saveCandidates.length && fallbackWorthTrying(); i++) {
+          const candidate = saveCandidates[i]
+          try {
+            const probed = await probeTikTokSource(candidate.url, tempDir, 'saveapi-source-' + i, {
+              timeoutMs: Math.min(45000, Math.max(15000, remainingBudgetMs()))
+            })
+            await considerSource(probed, candidate.label)
+          } catch (error) {
+            errors.push(candidate.label + ': ' + formatTikTokError(error))
+            if (isDiskFullError(error)) throw error
+          }
+        }
+        if (!saveCandidates.length) errors.push('SaveAPI: tidak ada varian video langsung pada respons.')
+      } catch (error) {
+        errors.push('SaveAPI: ' + formatTikTokError(error))
+        console.warn('[TikTok] SaveAPI fallback gagal:', error?.message || error)
+        if (isDiskFullError(error)) throw new Error('Disk server penuh saat pemeriksaan SaveAPI TikTok. Bersihkan penyimpanan atau atur ALVARETH_TIKTOK_TMPDIR ke lokasi lain.')
+      }
+    }
+    if (bestIsEnough()) return await prepareBest()
+
+    if (fallbackWorthTrying() && sourceUrl && /^https?:\/\//i.test(sourceUrl)) {
+      try {
+        console.log('[TikTok] Mencoba TikTok Embed resmi...')
+        const mediaUrl = await getTikTokEmbedMediaUrl(sourceUrl, res?.videoId)
+        const probed = await probeTikTokSource(mediaUrl, tempDir, 'embed-source', {
+          timeoutMs: Math.min(45000, Math.max(15000, remainingBudgetMs()))
+        })
+        await considerSource(probed, 'TikTok Embed')
       } catch (error) {
         errors.push('embed TikTok: ' + formatTikTokError(error))
-        console.warn('[TikTok] Embed comparison failed:', error?.stack || error)
-        if (isDiskFullError(error)) {
-          throw new Error('Disk server penuh saat pemeriksaan embed TikTok. Bersihkan penyimpanan atau atur ALVARETH_TIKTOK_TMPDIR ke lokasi lain.')
-        }
-      } finally {
-        await Promise.all([
-          fsp.rm(path.join(tempDir, 'embed-source.bin'), { force: true }).catch(() => {}),
-          fsp.rm(path.join(tempDir, 'embed-fallback.mp4'), { force: true }).catch(() => {})
-        ])
+        console.warn('[TikTok] Embed fallback gagal:', error?.message || error)
+        if (isDiskFullError(error)) throw new Error('Disk server penuh saat pemeriksaan embed TikTok. Bersihkan penyimpanan atau atur ALVARETH_TIKTOK_TMPDIR ke lokasi lain.')
       }
+    }
+    if (bestIsEnough()) return await prepareBest()
 
+    if (fallbackWorthTrying() && sourceUrl && /^https?:\/\//i.test(sourceUrl)) {
       let fallback = null
       try {
-        console.log('[TikTok] Memeriksa resolusi tertinggi melalui yt-dlp (tanpa batas resolusi)...')
+        console.log('[TikTok] Mencoba yt-dlp (budget sisa ' + Math.round(remainingBudgetMs() / 1000) + ' detik)...')
         fallback = await downloadYoutubeVideoYtDlp(sourceUrl, targetResolution || 'best', (percent, detail) => {
           if (Number.isFinite(Number(percent))) {
             const value = Math.max(0, Math.min(100, Number(percent)))
-            terminalProgress('Pemeriksaan yt-dlp', value, 0, NaN, String(detail || '').slice(0, 140))
+            terminalProgress('Unduhan yt-dlp', value, 0, NaN, String(detail || '').slice(0, 140))
+            setCurrentJobRange(20, 60, 'Mengunduh video (yt-dlp)')
+            reportCurrentJobFraction(value / 100, 'Mengunduh video (yt-dlp)')
           } else if (detail) console.log('[TikTok] yt-dlp:', String(detail).slice(0, 200))
-        }, { outputRoot: tempDir })
+        }, {
+          outputRoot: tempDir,
+          maxFileBytes: MAX_VIDEO_BYTES,
+          timeoutMs: Math.max(20000, remainingBudgetMs())
+        })
         const fileInfo = await fsp.stat(fallback.path)
         if (!fileInfo.size || fileInfo.size > MAX_VIDEO_BYTES) {
           throw new Error('Fallback yt-dlp menghasilkan file kosong atau lebih dari 150 MB.')
         }
+        updateCurrentJob({ stage: 'Memeriksa format video', percent: 62 })
         const sourceInfo = await inspectVideoFile(fallback.path)
         await verifyFirstVideoFrame(fallback.path)
-        const normalizedPath = path.join(tempDir, 'yt-dlp-fallback.mp4')
-        const normalized = await normalizeVideoToMp4(fallback.path, normalizedPath, sourceInfo, targetResolution)
-        considerPrepared({
-          ...normalized,
-          quality: 'yt-dlp ' + sourceInfo.width + 'x' + sourceInfo.height,
-          sourceInfo
-        }, 'yt-dlp ' + sourceInfo.width + 'x' + sourceInfo.height)
+        ytDlpCleanup = fallback.outputDir
+        await considerSource(
+          { path: fallback.path, sourceInfo },
+          'yt-dlp ' + sourceInfo.width + 'x' + sourceInfo.height
+        )
+        // Bila sumber yt-dlp kalah, file-nya sudah dibuang considerSource;
+        // foldernya dibersihkan di finally.
       } catch (error) {
         errors.push('yt-dlp: ' + formatTikTokError(error))
-        console.warn('[TikTok] Pemeriksaan yt-dlp gagal:', error?.stack || error)
-        if (isDiskFullError(error)) {
-          throw new Error('Disk server penuh saat pemeriksaan yt-dlp TikTok. Bersihkan penyimpanan atau atur ALVARETH_TIKTOK_TMPDIR ke lokasi lain yang memiliki ruang cukup.')
-        }
-      } finally {
-        if (fallback?.outputDir) await cleanupYtDlpDownload(fallback.outputDir).catch(() => {})
+        console.warn('[TikTok] yt-dlp fallback gagal:', error?.message || error)
+        if (fallback?.outputDir) ytDlpCleanup = fallback.outputDir
+        if (isDiskFullError(error)) throw new Error('Disk server penuh saat pemeriksaan yt-dlp TikTok. Bersihkan penyimpanan atau atur ALVARETH_TIKTOK_TMPDIR ke lokasi lain yang memiliki ruang cukup.')
       }
     }
+    if (bestSource) return await prepareBest()
 
-    // Only use a watermarked rendition if every clean source failed.
-    if (!bestPrepared && watermarkCandidate?.url && /^https?:\/\//i.test(watermarkCandidate.url)) {
-      const sourcePath = path.join(tempDir, 'watermark-source.bin')
-      const outputPath = path.join(tempDir, 'watermark-fallback.mp4')
+    // Watermark hanya bila semua sumber bersih gagal.
+    if (watermarkCandidate?.url) {
       try {
-        console.log('[TikTok] Semua sumber tanpa watermark gagal; memeriksa fallback watermark...')
-        await downloadVideoFile(watermarkCandidate.url, sourcePath)
-        const sourceInfo = await inspectVideoFile(sourcePath)
-        await verifyFirstVideoFrame(sourcePath)
-        const normalized = await normalizeVideoToMp4(sourcePath, outputPath, sourceInfo, targetResolution)
-        bestPrepared = {
-          ...normalized,
-          quality: 'HD watermark fallback',
-          sourceInfo
-        }
-        console.log('[TikTok] Fallback watermark berhasil diverifikasi:', sourceInfo.width + 'x' + sourceInfo.height)
+        console.log('[TikTok] Semua sumber tanpa watermark gagal; mencoba fallback watermark...')
+        const probed = await probeTikTokSource(watermarkCandidate.url, tempDir, 'watermark-source')
+        await considerSource(probed, 'HD watermark fallback')
+        return await prepareBest()
       } catch (error) {
         errors.push('watermark fallback: ' + formatTikTokError(error))
-        console.warn('[TikTok] Watermark fallback dilewati:', error?.message || error)
-        if (isDiskFullError(error)) {
-          throw new Error('Disk server penuh saat fallback watermark TikTok. Bersihkan penyimpanan atau atur ALVARETH_TIKTOK_TMPDIR ke lokasi lain.')
-        }
-      } finally {
-        await Promise.all([
-          fsp.rm(sourcePath, { force: true }).catch(() => {}),
-          fsp.rm(outputPath, { force: true }).catch(() => {})
-        ])
+        console.warn('[TikTok] Watermark fallback gagal:', error?.message || error)
+        if (isDiskFullError(error)) throw new Error('Disk server penuh saat fallback watermark TikTok. Bersihkan penyimpanan atau atur ALVARETH_TIKTOK_TMPDIR ke lokasi lain.')
       }
     }
 
-    if (bestPrepared) {
-      console.log(
-        '[TikTok] Mengirim resolusi tertinggi yang berhasil diverifikasi:',
-        bestPrepared.width + 'x' + bestPrepared.height,
-        '(' + bestPrepared.quality + ')'
-      )
-      return bestPrepared
-    }
     throw new Error('Semua sumber TikTok gagal. Detail per tahap:\n- ' + errors.join('\n- '))
   } finally {
+    if (ytDlpCleanup) await cleanupYtDlpDownload(ytDlpCleanup).catch(() => {})
     await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => {})
   }
 }
@@ -1955,7 +2244,7 @@ let handler = async (m, { conn, text, usedPrefix, command, progress }) => {
       const fallbackSourceUrl = getTikTokFallbackSourceUrl(res, url)
       let prepared
       try {
-        prog?.update('Mengunduh dan merender video', 20)
+        prog?.update('Mengunduh video', 20)
         prepared = await prepareBestTikTokVideo(res, fallbackSourceUrl, targetQuality)
       } catch (error) {
         const photoPost = error?.photoPost

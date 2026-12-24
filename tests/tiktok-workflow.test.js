@@ -192,7 +192,12 @@ test('Still photos render as a static video (image + music only, no zoom effect)
   // in an explanatory comment saying it must NOT be used).
   assert.doesNotMatch(stillRenderer, /zoompan=z=/)
   assert.doesNotMatch(stillRenderer, /scale=1440:2560/)
-  assert.match(stillRenderer, /scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280/)
+  // Kanvas 720x1280 kini lewat pre-scale sharp sekali (PRESCALED_VIDEO_FILTER)
+  // atau filter scale+pad bersama (PHOTO_VIDEO_FILTER) sebagai fallback;
+  // keduanya statis tanpa zoompan.
+  assert.match(plugin, /PHOTO_VIDEO_FILTER = 'scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280/)
+  assert.match(stillRenderer, /prescaled \? PRESCALED_VIDEO_FILTER : PHOTO_VIDEO_FILTER/)
+  assert.match(stillRenderer, /prescalePhotoForVideo\(imagePath, scaledPath\)/)
   assert.match(stillRenderer, /'-loop', '1', '-framerate', '30'/)
   assert.match(stillRenderer, /duration = Math\.min\(audioDuration, 60\)/)
 
