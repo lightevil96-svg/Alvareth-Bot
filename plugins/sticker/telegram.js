@@ -1,5 +1,5 @@
 import axios from 'axios'
-import { createSticker, StickerTypes } from 'wa-sticker-formatter'
+import { createStickerFromBuffer } from './sticker-engine.js'
 
 const botToken = '7935827856:AAGdbLXArulCigWyi6gqR07gi--ZPm7ewhc'
 
@@ -76,17 +76,19 @@ async function sendStickerPack(conn, jid, stickers, title, quoted) {
 
     for (let s of chunk) {
       try {
-        const { data } = await axios.get(s.url, {
+        const res = await axios.get(s.url, {
           responseType: 'arraybuffer',
           timeout: 20000
         })
 
-        const buffer = Buffer.from(data)
+        const buffer = Buffer.from(res.data)
 
-        const sticker = await createSticker(buffer, {
-          pack: 'ᴀʟᴠᴀʀᴇᴛʜ ʙᴏᴛ',
+        // DEFAULT lama = crop tengah memenuhi kanvas (cover).
+        const sticker = await createStickerFromBuffer(buffer, {
+          packname: 'ᴀʟᴠᴀʀᴇᴛʜ ʙᴏᴛ',
           author: 'ʙʏ ʟɪɢʜᴛ ᴠ',
-          type: StickerTypes.DEFAULT
+          fit: 'cover',
+          mimeHint: res.headers?.['content-type'] || ''
         })
 
         stickerList.push({ data: sticker })

@@ -1,5 +1,5 @@
 import axios from 'axios';
-import { Sticker, StickerTypes } from 'wa-sticker-formatter';
+import { createStickerFromBuffer } from '../sticker/sticker-engine.js';
 
 let handler = async (m, { conn, args }) => {
   var arr = ["atas", "bawah"];
@@ -57,11 +57,27 @@ handler.command = /^(putarkoin)$/i;
 export default handler;
 
 async function createSticker(img, url, packName, authorName, quality) {
-  const stickerMetadata = {
-    type: StickerTypes.FULL,
-    pack: packName,
+  // Engine lokal hanya menerima buffer; ikon URL diunduh dulu dengan
+  // timeout dan batas ukuran (paket formatter stiker lama mengunduh sendiri
+  // sekaligus membawa sharp bersarang yang diduga memicu SIGABRT).
+  let buffer = img ? Buffer.from(img) : null;
+  let mimeHint = 'image/png';
+  if (!buffer) {
+    const res = await axios.get(url, {
+      responseType: 'arraybuffer',
+      timeout: 20000,
+      maxContentLength: 10 * 1024 * 1024,
+      maxBodyLength: 10 * 1024 * 1024
+    });
+    buffer = Buffer.from(res.data);
+    mimeHint = res.headers?.['content-type'] || mimeHint;
+  }
+  if (!buffer.length) throw new Error('Gambar koin kosong.');
+  return createStickerFromBuffer(buffer, {
+    fit: 'contain',
+    mimeHint,
+    packname: packName,
     author: authorName,
-    quality,
-  };
-  return new Sticker(img ? img : url, stickerMetadata).toBuffer();
+    quality
+  });
 }

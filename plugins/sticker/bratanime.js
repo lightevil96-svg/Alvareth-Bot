@@ -1,4 +1,4 @@
-import { createSticker, StickerTypes } from 'wa-sticker-formatter'
+import { createStickerFromBuffer } from './sticker-engine.js'
 
 let handler = async (m, { conn, text }) => {
   try {
@@ -6,12 +6,15 @@ let handler = async (m, { conn, text }) => {
 
     const url = `https://api.nexray.web.id/maker/bratanime?text=${encodeURIComponent(text)}`
     
-    const res = await fetch(url)
+    const res = await fetch(url, { signal: AbortSignal.timeout(30000) })
+    if (!res.ok) throw new Error('API bratanime gagal: HTTP ' + res.status)
     const buffer = Buffer.from(await res.arrayBuffer())
+    if (!buffer.length) throw new Error('API bratanime mengembalikan gambar kosong.')
 
-    const stickerBuffer = await createSticker(buffer, {
-      type: StickerTypes.FULL,
-      pack: 'ᴀʟᴠᴀʀᴇᴛʜ ʙᴏᴛ',
+    const stickerBuffer = await createStickerFromBuffer(buffer, {
+      fit: 'contain',
+      mimeHint: res.headers.get('content-type') || 'image/png',
+      packname: 'ᴀʟᴠᴀʀᴇᴛʜ ʙᴏᴛ',
       author: 'ʙy ʟɪɢʜᴛ ᴠ',
       categories: ['✨'],
       id: '.',

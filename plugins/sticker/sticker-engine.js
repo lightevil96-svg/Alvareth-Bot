@@ -115,28 +115,84 @@ function runFfmpeg(input, outputArgs, timeoutMs = 90_000) {
   })
 }
 
-function stickerFilter(size) {
+// Opsi fit/background/quality/categories/id ditambahkan saat migrasi dari
+// paket formatter stiker lama (2026-12-24): paket itu membawa sharp bersarang
+// 0.30.7 yang hidup berdampingan dengan sharp 0.33.5 bot dan diduga kuat
+// menyebabkan crash native SIGABRT (mis. .neko setelah .sa). Engine lokal
+// ini kini satu-satunya jalur stiker: 'contain' = StickerTypes.FULL lama
+// (gambar utuh + padding), 'cover' = StickerTypes.DEFAULT lama (crop
+// tengah memenuhi kanvas persegi).
+function normalizeFit(value) {
+  const fit = String(value || '').toLowerCase()
+  if (fit === 'cover' || fit === 'crop' || fit === 'cropped' || fit === 'default') return 'cover'
+  return 'contain'
+}
+
+function parseBackground(value) {
+  if (value == null || value === '' || value === 'transparent') {
+    return { r: 0, g: 0, b: 0, alpha: 0 }
+  }
+  if (typeof value === 'object') {
+    const channel = v => Math.max(0, Math.min(255, Math.round(Number(v) || 0)))
+    return {
+      r: channel(value.r), g: channel(value.g), b: channel(value.b),
+      alpha: value.alpha == null ? 1 : Math.max(0, Math.min(1, Number(value.alpha) || 0))
+    }
+  }
+  const named = { white: '#ffffff', black: '#000000' }[String(value).toLowerCase()]
+  const hex = String(named || value).trim().replace(/^#/, '')
+  if (/^[0-9a-f]{3}$/i.test(hex)) {
+    const [r, g, b] = hex.split('').map(c => parseInt(c + c, 16))
+    return { r, g, b, alpha: 1 }
+  }
+  if (/^[0-9a-f]{6}([0-9a-f]{2})?$/i.test(hex)) {
+    return {
+      r: parseInt(hex.slice(0, 2), 16),
+      g: parseInt(hex.slice(2, 4), 16),
+      b: parseInt(hex.slice(4, 6), 16),
+      alpha: hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1
+    }
+  }
+  return { r: 0, g: 0, b: 0, alpha: 0 }
+}
+
+function ffmpegColor({ r, g, b, alpha }) {
+  const byte = v => Math.round(v).toString(16).padStart(2, '0')
+  return '0x' + byte(r) + byte(g) + byte(b) + byte(alpha * 255)
+}
+
+function qualityLadder(ladder, quality) {
+  if (!Number.isFinite(quality)) return ladder
+  const capped = ladder.filter(q => q <= quality)
+  return capped.length ? capped : [Math.max(1, Math.round(quality))]
+}
+
+function stickerFilter(size, fit = 'contain', background = null) {
+  if (normalizeFit(fit) === 'cover') {
+    return 'scale=' + size + ':' + size + ':force_original_aspect_ratio=increase:flags=lanczos,' +
+      'crop=' + size + ':' + size + ',' +
+      'format=yuva420p'
+  }
   return 'scale=' + size + ':' + size + ':force_original_aspect_ratio=decrease:flags=lanczos,' +
-    'pad=' + size + ':' + size + ':(ow-iw)/2:(oh-ih)/2:color=0x00000000,' +
+    'pad=' + size + ':' + size + ':(ow-iw)/2:(oh-ih)/2:color=' + ffmpegColor(parseBackground(background)) + ',' +
     'format=yuva420p'
 }
 
-const STICKER_FILTER = stickerFilter(512)
 
-async function encodeStillWithFfmpeg(input) {
+async function encodeStillWithFfmpeg(input, { size = 512, fit = 'contain', background = null, quality = null } = {}) {
   let smallest = null
   let lastError = null
 
-  for (const quality of [75, 60, 45, 32, 24, 18, 12]) {
+  for (const qualityStep of qualityLadder([75, 60, 45, 32, 24, 18, 12], quality)) {
     try {
       const output = await runFfmpeg(input, [
         '-map', '0:v:0',
         '-frames:v', '1',
-        '-vf', STICKER_FILTER,
+        '-vf', stickerFilter(size, fit, background),
         '-an', '-sn', '-dn',
         '-c:v', 'libwebp',
         '-lossless', '0',
-        '-quality', String(quality),
+        '-quality', String(qualityStep),
         '-preset', 'picture',
         '-threads', '1'
       ])
@@ -160,7 +216,7 @@ async function encodeStillWithFfmpeg(input) {
   throw new Error('Gambar terlalu besar untuk dikompres menjadi stiker WhatsApp.')
 }
 
-async function encodeAnimatedWithFfmpeg(input, { maxSeconds = VIDEO_SECONDS, maxBytes = ANIMATED_TARGET_BYTES, targetBytes = ANIMATED_TARGET_BYTES, size = 512, maxFps = 10, fixedFps = false } = {}) {
+async function encodeAnimatedWithFfmpeg(input, { maxSeconds = VIDEO_SECONDS, maxBytes = ANIMATED_TARGET_BYTES, targetBytes = ANIMATED_TARGET_BYTES, size = 512, maxFps = 10, fixedFps = false, fit = 'contain', background = null, quality = null } = {}) {
   let smallest = null
   let lastError = null
   let encoder = 'libwebp_anim'
@@ -206,7 +262,7 @@ async function encodeAnimatedWithFfmpeg(input, { maxSeconds = VIDEO_SECONDS, max
   const trySize = async (trySizeValue, tryProfiles) => {
     for (const profile of tryProfiles) {
       const filter =
-        'fps=' + profile.fps + ',' + stickerFilter(trySizeValue)
+        'fps=' + profile.fps + ',' + stickerFilter(trySizeValue, fit, background)
       try {
         let output
         try {
@@ -258,7 +314,10 @@ async function encodeAnimatedWithFfmpeg(input, { maxSeconds = VIDEO_SECONDS, max
     return null
   }
 
-  const fitted = await trySize(size, profiles)
+  const cappedProfiles = Number.isFinite(quality)
+    ? profiles.map(profile => ({ ...profile, quality: Math.min(profile.quality, Math.max(1, Math.round(quality))) }))
+    : profiles
+  const fitted = await trySize(size, cappedProfiles)
   if (fitted) return fitted
   if (smallest && smallest.length <= maxBytes) return smallest
 
@@ -297,7 +356,7 @@ async function encodeAnimatedWithFfmpeg(input, { maxSeconds = VIDEO_SECONDS, max
   throw new Error('Video tidak dapat dikonversi menjadi WebP animasi.')
 }
 
-async function encodeImageWithSharp(input) {
+async function encodeImageWithSharp(input, { size = 512, fit = 'contain', background = null, quality = null } = {}) {
   const sharpModule = await import('sharp')
   const sharp = sharpModule.default || sharpModule
   const metadata = await sharp(input, {
@@ -309,20 +368,21 @@ async function encodeImageWithSharp(input) {
   const targetBytes = animated ? ANIMATED_TARGET_BYTES : STATIC_TARGET_BYTES
   let smallest = null
 
-  for (const quality of (animated ? [70, 60, 50, 40, 32, 24] : [82, 72, 62, 52, 42, 32, 24, 18, 12])) {
+  for (const qualityStep of qualityLadder(animated ? [70, 60, 50, 40, 32, 24] : [82, 72, 62, 52, 42, 32, 24, 18, 12], quality)) {
     const output = await sharp(input, {
       animated: true,
       failOn: 'error',
       limitInputPixels: 268402689
     })
       .rotate()
-      .resize(512, 512, {
-        fit: 'contain',
-        background: { r: 0, g: 0, b: 0, alpha: 0 },
+      .resize(size, size, {
+        fit: normalizeFit(fit),
+        position: 'centre',
+        background: parseBackground(background),
         withoutEnlargement: false
       })
       .webp({
-        quality,
+        quality: qualityStep,
         alphaQuality: 80,
         effort: 6,
         smartSubsample: true,
@@ -337,16 +397,19 @@ async function encodeImageWithSharp(input) {
   }
 
   if (smallest && smallest.length <= targetBytes) return smallest
-  if (animated) return encodeAnimatedWithFfmpeg(input)
-  return encodeStillWithFfmpeg(input)
+  if (animated) return encodeAnimatedWithFfmpeg(input, { size, fit, background, quality })
+  return encodeStillWithFfmpeg(input, { size, fit, background, quality })
 }
 
-function createExif(packname, author) {
+function createExif(packname, author, { categories = null, id = null } = {}) {
+  const emojis = Array.isArray(categories)
+    ? categories.map(c => String(c).slice(0, 32)).filter(Boolean).slice(0, 8)
+    : []
   const metadata = {
-    'sticker-pack-id': randomBytes(16).toString('hex'),
+    'sticker-pack-id': id ? String(id).slice(0, 128) : randomBytes(16).toString('hex'),
     'sticker-pack-name': String(packname || 'Alvareth Bot').slice(0, 128),
     'sticker-pack-publisher': String(author || '').slice(0, 128),
-    emojis: ['']
+    emojis: emojis.length ? emojis : ['']
   }
   const json = Buffer.from(JSON.stringify(metadata), 'utf8')
   const header = Buffer.from([
@@ -359,10 +422,10 @@ function createExif(packname, author) {
   return exif
 }
 
-async function attachStickerExif(buffer, packname, author) {
+async function attachStickerExif(buffer, packname, author, metadataOptions = {}) {
   const image = new webp.Image()
   await image.load(buffer)
-  image.exif = createExif(packname, author)
+  image.exif = createExif(packname, author, metadataOptions)
   const output = await image.save(null)
   const result = Buffer.from(output)
   if (!isWebp(result)) throw new Error('Gagal menambahkan metadata stiker WebP.')
@@ -427,18 +490,24 @@ export async function createStickerFromBuffer(input, options = {}) {
     ? requestedFps
     : 10
   const fixedFps = options.fixedFps === true
+  const fit = normalizeFit(options.fit || options.type)
+  const background = options.background ?? null
+  const requestedQuality = Number(options.quality)
+  const quality = Number.isFinite(requestedQuality) && requestedQuality > 0
+    ? Math.max(1, Math.min(100, Math.round(requestedQuality)))
+    : null
   if (isVideo || detected?.ext === 'gif' || detected?.ext === 'apng') {
     const requestedSeconds = Number(options.maxVideoSeconds)
     const maxVideoSeconds = Number.isFinite(requestedSeconds) && requestedSeconds > 0
       ? requestedSeconds
       : VIDEO_SECONDS
-    webpBuffer = await encodeAnimatedWithFfmpeg(buffer, { maxSeconds: maxVideoSeconds, maxBytes: maxStickerBytes, targetBytes, size, maxFps, fixedFps })
+    webpBuffer = await encodeAnimatedWithFfmpeg(buffer, { maxSeconds: maxVideoSeconds, maxBytes: maxStickerBytes, targetBytes, size, maxFps, fixedFps, fit, background, quality })
   } else {
     try {
-      webpBuffer = await encodeImageWithSharp(buffer)
+      webpBuffer = await encodeImageWithSharp(buffer, { size, fit, background, quality })
     } catch (error) {
       console.warn('[STICKER] Sharp gagal; mencoba konversi gambar lokal dengan FFmpeg:', error?.message || error)
-      webpBuffer = await encodeStillWithFfmpeg(buffer)
+      webpBuffer = await encodeStillWithFfmpeg(buffer, { size, fit, background, quality })
     }
   }
 
@@ -446,7 +515,7 @@ export async function createStickerFromBuffer(input, options = {}) {
     throw new Error('Hasil konversi tidak memiliki struktur file WebP yang valid.')
   }
 
-  const finalBuffer = await attachStickerExif(webpBuffer, options.packname, options.author)
+  const finalBuffer = await attachStickerExif(webpBuffer, options.packname, options.author, { categories: options.categories, id: options.id })
   const isAnimatedOutput = isAnimatedWebp(webpBuffer)
   const finalLimit = isAnimatedOutput ? maxStickerBytes : MAX_STATIC_STICKER_BYTES
   if (finalBuffer.length > finalLimit) {

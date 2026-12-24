@@ -8,7 +8,7 @@
 
 import { createCanvas, loadImage } from "@napi-rs/canvas"
 import fetch from "node-fetch"
-import { createSticker, StickerTypes } from "wa-sticker-formatter"
+import { createStickerFromBuffer } from "../sticker/sticker-engine.js"
 
 let handler = async (m, { text, conn, usedPrefix, command }) => {
   if (!text) {
@@ -95,9 +95,10 @@ let handler = async (m, { text, conn, usedPrefix, command }) => {
       )
     })
 
-    const stickerBuffer = await createSticker(canvas.toBuffer("image/png"), {
-      type: StickerTypes.FULL,
-      pack: "ᴀʟᴠᴀʀᴇᴛʜ ʙᴏᴛ",
+    const stickerBuffer = await createStickerFromBuffer(canvas.toBuffer("image/png"), {
+      fit: "contain",
+      mimeHint: "image/png",
+      packname: "ᴀʟᴠᴀʀᴇᴛʜ ʙᴏᴛ",
       author: "ʙy ʟɪɢʜᴛ ᴠ",
       quality: 80
     })

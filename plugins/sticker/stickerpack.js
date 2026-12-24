@@ -1,5 +1,5 @@
 import axios from 'axios'
-import { createSticker, StickerTypes } from 'wa-sticker-formatter'
+import { createStickerFromBuffer } from './sticker-engine.js'
 
 if (!global.getStickerSession) global.getStickerSession = {}
 
@@ -71,12 +71,12 @@ async function sendStickerPack(conn, jid, stickers, title, quoted) {
 
         const buffer = Buffer.from(img.data)
 
-        const sticker = await createSticker(buffer, {
-          pack: 'ᴀʟᴠᴀʀᴇᴛʜ ʙᴏᴛ',
+        // FULL lama = contain, DEFAULT lama = crop tengah (cover).
+        const sticker = await createStickerFromBuffer(buffer, {
+          packname: 'ᴀʟᴠᴀʀᴇᴛʜ ʙᴏᴛ',
           author: 'ʙʏ ʟɪɢʜᴛ ᴠ',
-          type: s.animated
-            ? StickerTypes.FULL
-            : StickerTypes.DEFAULT
+          fit: s.animated ? 'contain' : 'cover',
+          mimeHint: img.headers?.['content-type'] || ''
         })
 
         stickerList.push({ data: sticker })

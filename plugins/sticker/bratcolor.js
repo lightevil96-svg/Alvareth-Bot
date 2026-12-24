@@ -7,7 +7,7 @@
  **/
 
 import axios from 'axios'
-import { Sticker, StickerTypes } from 'wa-sticker-formatter'
+import { createStickerFromBuffer } from './sticker-engine.js'
 
 const colorMap = {
   putih: '#ffffff',
@@ -37,15 +37,16 @@ let hilman = async (m, { conn, text }) => {
   try {
     let url = `https://brat.siputzx.my.id/image?text=${encodeURIComponent(teks)}&background=${encodeURIComponent(background)}&color=${encodeURIComponent(color)}&emojiStyle=apple`
 
-    let { data } = await axios.get(url, { responseType: 'arraybuffer' })
-    let stiker = new Sticker(data, {
-      pack: 'ᴀʟᴠᴀʀᴇᴛʜ ʙᴏᴛ',
+    let res = await axios.get(url, { responseType: 'arraybuffer', timeout: 30000 })
+    let stiker = await createStickerFromBuffer(Buffer.from(res.data), {
+      packname: 'ᴀʟᴠᴀʀᴇᴛʜ ʙᴏᴛ',
       author: 'ʙy ʟɪɢʜᴛ ᴠ',
-      type: StickerTypes.FULL,
+      fit: 'contain',
+      mimeHint: res.headers?.['content-type'] || 'image/png',
       quality: 80
     })
 
-    await conn.sendFile(m.chat, await stiker.build(), 'brat.webp', '', m)
+    await conn.sendFile(m.chat, stiker, 'brat.webp', '', m)
   } catch (e) {
     console.error(e)
     m.reply('❌ Gagal generate brat color!')

@@ -5,7 +5,7 @@ note : ga bagus si cuman gabut doang bjier
 */
 
 import { createCanvas } from 'canvas'
-import { Sticker, StickerTypes } from 'wa-sticker-formatter'
+import { createStickerFromBuffer } from '../sticker/sticker-engine.js'
 
 let handler = async (m, { conn, text, usedPrefix, command }) => {
     if (!text) throw `Kirimkan teks.\nContoh: ${usedPrefix + command} ini teks`
@@ -59,15 +59,14 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 
     const buffer = canvas.toBuffer('image/png')
 
-    const sticker = new Sticker(buffer, {
-        pack: 'ᴀʟᴠᴀʀᴇᴛʜ ʙᴏᴛ',
+    const stickerBuffer = await createStickerFromBuffer(buffer, {
+        packname: 'ᴀʟᴠᴀʀᴇᴛʜ ʙᴏᴛ',
         author: 'ʙy ʟɪɢʜᴛ ᴠ',
-        type: StickerTypes.FULL,
+        fit: 'contain',
+        mimeHint: 'image/png',
         quality: 100,
         background: '#FFFFFF'
     })
-
-    const stickerBuffer = await sticker.toBuffer()
     await conn.sendMessage(m.chat, { sticker: stickerBuffer }, { quoted: m })
 }
 
