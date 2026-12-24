@@ -161,24 +161,35 @@ global.prefix = new RegExp('^[' + String(prefixChars).replace(/[|\\{}()[\]^$+*?.
 
 // Database lowdb.
 global.db = new Low(new JSONFile(DATABASE_PATH), { users: {}, chats: {}, stats: {}, msgs: {}, sticker: {}, settings: {} })
+// PENTING: konstruktor Low mengisi db.data dengan defaultData, jadi
+// db.data TIDAK pernah null sebelum read. Pemeriksaan lama
+// "if (db.data !== null) return db.data" membuat loadDatabase selalu
+// mengembalikan database kosong tanpa membaca file: setiap restart bot
+// kehilangan semua user/chat/pengaturan (termasuk groupAccess dari panel)
+// dan db.write pertama menimpa database.json dengan data kosong itu.
+// Flag terpisah ini memastikan file benar-benar dibaca sekali saat startup.
+let databaseLoaded = false
 global.loadDatabase = async function loadDatabase() {
   if (global.db.READ) {
     return new Promise((resolve) => {
       const timer = setInterval(() => {
         if (!global.db.READ) {
           clearInterval(timer)
-          resolve(global.db.data == null ? global.loadDatabase() : global.db.data)
+          resolve(databaseLoaded ? global.db.data : global.loadDatabase())
         }
       }, 100)
     })
   }
-  if (global.db.data !== null) return global.db.data
+  if (databaseLoaded) return global.db.data
 
   global.db.READ = true
   try {
     await global.db.read()
   } catch (error) {
-    console.error(chalk.red('Gagal membaca database:'), error)
+    // Jangan lanjut dengan database kosong: db.write berikutnya akan
+    // menimpa file yang sebenarnya masih bisa diselamatkan manual.
+    console.error(chalk.red('Gagal membaca database, bot dihentikan agar file tidak tertimpa:'), error)
+    process.exit(1)
   } finally {
     global.db.READ = false
   }
@@ -187,6 +198,7 @@ global.loadDatabase = async function loadDatabase() {
     users: {}, chats: {}, stats: {}, msgs: {}, sticker: {}, settings: {},
     ...(global.db.data || {})
   }
+  databaseLoaded = true
   global.db.chain = _.chain(global.db.data)
   return global.db.data
 }
