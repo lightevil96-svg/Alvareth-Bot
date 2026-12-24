@@ -26,6 +26,7 @@ import { createPairingCodeRequester, normalizePairingPhoneNumber } from './lib/w
 import { getWhatsAppWebSocketState, hasLinkedWhatsAppSession, isWhatsAppRestartRequired, isWhatsAppSocketOpen, trackWhatsAppSocket } from './lib/whatsapp-connection.js'
 import { createWhatsAppReconnectController } from './lib/whatsapp-reconnect.js'
 import { resetProgressOnStartup } from './lib/progress.js'
+import { refreshGroupDirectory, startGroupDirectoryAutoRefresh } from './lib/group-directory.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
@@ -674,6 +675,11 @@ async function connectionUpdate(update) {
     socketReconnect.reset()
     const { id, name } = activeSocket.user || {}
     console.log(chalk.greenBright('✅ Bot terhubung:'), chalk.white(name || '-'), chalk.gray(`(${id || '-'})`))
+    // Cache nama grup untuk panel + picker .swgc: refresh sekali setelah
+    // terhubung (hanya bila cache basi) + interval 30 menit. Tidak
+    // memblokir startup dan kegagalannya tidak mengganggu bot.
+    refreshGroupDirectory(activeSocket).catch(() => {})
+    startGroupDirectoryAutoRefresh(() => global.conn)
   }
 }
 

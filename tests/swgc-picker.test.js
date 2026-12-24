@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import handler, {
   buildSwgcPickerRows,
   getSwgcPage,
@@ -66,11 +69,19 @@ test('SWGC: nomor grup di judul baris mengikuti urutan global, bukan per halaman
 
 test('SWGC: perintah swgcpage menampilkan halaman berikutnya dari sesi yang sama', async () => {
   const groups = makeGroups(25)
+  // Picker hanya grup dicentang boleh .swgc; nama dari cache direktori
+  // segar, jadi groupFetchAllParticipating tidak boleh dipanggil lagi.
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alvareth-swgc-picker-'))
+  process.env.ALVARETH_DATA_DIR = dataDir
+  fs.writeFileSync(path.join(dataDir, 'groups-cache.json'), JSON.stringify({
+    version: 1,
+    updatedAt: Date.now(),
+    groups: groups.map(group => ({ ...group, participants: 10 }))
+  }))
+  global.db = { data: { settings: { swgcAccess: { allowedGroups: groups.map(g => g.id) } } } }
   const sent = []
   const conn = {
-    groupFetchAllParticipating: async () => Object.fromEntries(
-      groups.map(group => [group.id, { id: group.id, subject: group.subject }])
-    ),
+    groupFetchAllParticipating: async () => { throw new Error('tidak boleh fetch semua grup saat cache segar') },
     sendMessage: async (_chat, payload) => {
       sent.push(payload)
       return { key: { id: 'picker-' + sent.length } }

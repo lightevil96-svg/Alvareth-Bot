@@ -1,4 +1,11 @@
 import { randomBytes } from 'node:crypto'
+import {
+  isGroupsCacheStale,
+  readGroupsCache,
+  refreshGroupDirectory,
+  resolveSwgcAllowedGroups,
+  updateGroupsCache
+} from '../../lib/group-directory.js'
 
 // WhatsApp hanya menampilkan maksimal 10 baris dalam satu daftar
 // native-flow/single-select, dihitung untuk semua section. Kode lama
@@ -163,8 +170,38 @@ function createStatusMessage(m, text) {
   }
 }
 
-const SWGC_MIN_INTERVAL_MS = 15 * 1000
-const SWGC_RATE_LIMIT_COOLDOWN_MS = 60 * 1000
+export const SWGC_MIN_INTERVAL_MS = 30 * 1000
+// Cooldown rate-limit berurutan dieskalasi agar tidak memperparah
+// pembatasan server WhatsApp; reset setelah pengiriman sukses.
+export const SWGC_RATE_LIMIT_COOLDOWNS_MS = [60 * 1000, 180 * 1000, 300 * 1000]
+
+export function getSwgcCooldownMs(consecutiveRateLimits = 0) {
+  const index = Math.min(
+    Math.max(0, Math.floor(Number(consecutiveRateLimits) || 0)),
+    SWGC_RATE_LIMIT_COOLDOWNS_MS.length - 1
+  )
+  return SWGC_RATE_LIMIT_COOLDOWNS_MS[index]
+}
+
+export function formatSwgcRetryTime(epochMs) {
+  try {
+    return new Intl.DateTimeFormat('id-ID', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      timeZone: 'Asia/Jakarta'
+    }).format(new Date(epochMs)).replace(':', '.') + ' WIB'
+  } catch {
+    return 'beberapa menit lagi'
+  }
+}
+
+function rateLimitMessage(cooldownUntil) {
+  const waitSeconds = Math.max(1, Math.ceil((cooldownUntil - Date.now()) / 1000))
+  return 'WhatsApp menolak Status Grup karena rate limit server WhatsApp (batas dari WhatsApp, bukan error bot). ' +
+    'Bot menghentikan percobaan ulang selama ' + waitSeconds + ' detik agar pembatasan tidak makin parah. ' +
+    'Coba lagi sekali setelah pukul ' + formatSwgcRetryTime(cooldownUntil) + ', dan jangan spam .swgc.'
+}
 
 function isRateLimitError(error) {
   return /rate-overlimit|rate[ -]over[ -]limit|too many requests|\\b429\\b/i.test(
@@ -188,8 +225,7 @@ async function sendGroupStatus(conn, groupId, message) {
   try {
     const cooldownUntil = Number(global.__ALVARETH_SWGC_COOLDOWN_UNTIL || 0)
     if (cooldownUntil > Date.now()) {
-      const waitSeconds = Math.ceil((cooldownUntil - Date.now()) / 1000)
-      throw new Error('WhatsApp sedang membatasi pengiriman Status Grup. Tunggu sekitar ' + waitSeconds + ' detik sebelum mencoba lagi.')
+      throw new Error(rateLimitMessage(cooldownUntil))
     }
 
     const lastSentAt = Number(global.__ALVARETH_SWGC_LAST_SEND_AT || 0)
@@ -209,11 +245,17 @@ async function sendGroupStatus(conn, groupId, message) {
       )
       global.__ALVARETH_SWGC_LAST_SEND_AT = Date.now()
       global.__ALVARETH_SWGC_COOLDOWN_UNTIL = 0
+      global.__ALVARETH_SWGC_RATE_LIMIT_STREAK = 0
       return result
     } catch (error) {
       if (isRateLimitError(error)) {
-        global.__ALVARETH_SWGC_COOLDOWN_UNTIL = Date.now() + SWGC_RATE_LIMIT_COOLDOWN_MS
-        throw new Error('WhatsApp menolak Status Grup karena rate limit. Bot otomatis menghentikan percobaan ulang selama 60 detik agar tidak memperparah pembatasan. Setelah itu jalankan .swgc sekali lagi.')
+        // Tanpa retry otomatis: satu relay yang kena rate limit langsung
+        // cooldown eskalasi 60 -> 180 -> 300 detik.
+        const streak = Number(global.__ALVARETH_SWGC_RATE_LIMIT_STREAK || 0)
+        const cooldownUntil = Date.now() + getSwgcCooldownMs(streak)
+        global.__ALVARETH_SWGC_RATE_LIMIT_STREAK = streak + 1
+        global.__ALVARETH_SWGC_COOLDOWN_UNTIL = cooldownUntil
+        throw new Error(rateLimitMessage(cooldownUntil))
       }
       throw error
     }
@@ -231,7 +273,7 @@ async function sendGroupPicker(m, conn, pending, token, prefix, page = 0) {
     : ''
 
   return conn.sendMessage(m.chat, {
-    text: 'Pilih grup tujuan untuk Status Grup.\nTotal tersedia: ' + pending.groups.length + ' grup.' + pageText,
+    text: 'Pilih grup tujuan untuk Status Grup.\nTotal grup yang diizinkan .swgc: ' + pending.groups.length + ' grup.' + pageText,
     footer: global.namebot || 'Alvareth Bot',
     optionText: 'Pilih Grup',
     optionTitle: '📣 Kirim Status ke Grup',
@@ -253,16 +295,71 @@ async function sendGroupPicker(m, conn, pending, token, prefix, page = 0) {
   }, { quoted: m, noAlvarethPreview: true })
 }
 
+async function fetchGroupMetadataLimited(conn, groupId) {
+  if (typeof conn?.groupMetadata !== 'function') return null
+  let timer
+  try {
+    return await Promise.race([
+      Promise.resolve(conn.groupMetadata(groupId)),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('groupMetadata timeout')), 8000)
+        if (typeof timer.unref === 'function') timer.unref()
+      })
+    ])
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * Picker .swgc HANYA menampilkan grup yang dicentang boleh .swgc di
+ * panel (settings.swgcAccess, fallback groupAccess/default handler).
+ * Nama diambil dari cache direktori; groupFetchAllParticipating hanya
+ * bila cache kosong/basi >30 menit — bukan setiap .swgc (fetch 93 grup
+ * berulang ikut memicu rate limit). Nama yang belum ada di cache
+ * diambil per grup yang diizinkan saja, paralel terbatas 3.
+ */
+async function resolveSwgcPickerGroups(conn) {
+  const allowedIds = resolveSwgcAllowedGroups(global.db?.data?.settings)
+  if (!allowedIds.length) return []
+
+  let cache = readGroupsCache()
+  if (isGroupsCacheStale(cache)) {
+    cache = await refreshGroupDirectory(conn)
+  }
+  const byId = new Map(cache.groups.map(group => [group.id, group]))
+
+  const missing = allowedIds.filter(id => !byId.get(id)?.subject || byId.get(id).subject === 'Grup tanpa nama')
+  if (missing.length) {
+    const fetched = []
+    for (let i = 0; i < missing.length; i += 3) {
+      const batch = await Promise.all(
+        missing.slice(i, i + 3).map(id => fetchGroupMetadataLimited(conn, id))
+      )
+      for (const metadata of batch) {
+        if (metadata?.id) fetched.push(metadata)
+      }
+    }
+    if (fetched.length) {
+      const updated = updateGroupsCache(fetched)
+      for (const group of updated.groups) byId.set(group.id, group)
+    }
+  }
+
+  return allowedIds
+    .map(id => ({ id, subject: byId.get(id)?.subject || 'Grup tanpa nama' }))
+    .sort((a, b) => a.subject.localeCompare(b.subject, 'id') || a.id.localeCompare(b.id))
+}
+
 async function showGroupButtons(m, conn, message, prefix) {
   cleanPending()
 
-  const groups = Object.values(await conn.groupFetchAllParticipating())
-    .filter(group => group?.id && group.id.endsWith('@g.us'))
-    .sort((a, b) => String(a.subject || '').localeCompare(String(b.subject || ''), 'id'))
-    .map(group => ({ id: group.id, subject: group.subject || 'Grup tanpa nama' }))
+  const groups = await resolveSwgcPickerGroups(conn)
 
   if (!groups.length) {
-    return m.reply('❌ Bot belum tergabung di grup WhatsApp mana pun.')
+    return m.reply('❌ Belum ada grup yang diizinkan untuk .swgc. Centang di panel menu Grup kolom Boleh .swgc lalu Simpan.')
   }
 
   const token = randomBytes(8).toString('hex')
@@ -334,6 +431,11 @@ const handler = async (m, { conn, text, usedPrefix, command, isAdmin, isOwner })
     if (!pending.groups.some(group => group.id === groupId)) {
       return m.reply('❌ Grup tersebut tidak termasuk dalam daftar pilihan SWGC ini.')
     }
+    // Validasi ulang izin saat kirim: centang panel bisa berubah di
+    // tengah sesi picker, pilihan lama tidak boleh tetap terkirim.
+    if (!resolveSwgcAllowedGroups(global.db?.data?.settings).includes(groupId)) {
+      return m.reply('❌ Grup tersebut sudah tidak diizinkan untuk .swgc. Centang lagi di panel menu Grup kolom Boleh .swgc lalu Simpan, kemudian jalankan .swgc kembali.')
+    }
 
     pending.used = true
     try {
@@ -366,7 +468,7 @@ const handler = async (m, { conn, text, usedPrefix, command, isAdmin, isOwner })
       'Cara pakai .swgc:\n' +
       '1. Kirim foto/video beserta caption di chat pribadi atau chat biasa.\n' +
       '2. Reply pesan tersebut dengan .swgc.\n' +
-      '3. Pilih grup tujuan dari tombol yang muncul. Kalau grupmu banyak, pakai "Halaman berikutnya" di dalam daftar yang sama untuk melihat semua grup.\n\n' +
+      '3. Pilih grup tujuan dari tombol yang muncul. Hanya grup yang dicentang Boleh .swgc di panel menu Grup yang ditampilkan; kalau banyak, pakai "Halaman berikutnya" di dalam daftar yang sama.\n\n' +
       'Kamu juga bisa reply teks untuk membuat Status Grup berbentuk teks.'
     )
   }
