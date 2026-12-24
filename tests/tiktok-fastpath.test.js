@@ -2,7 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   decideTikTokOutput,
-  shouldAcceptTikTokCandidate,
+  rankTikTokSource,
+  compareTikTokSources,
+  isTikTokQualityCeiling,
+  couldTikTokMetadataBeatSource,
   sortTikTokCandidates,
   parseFrameRate
 } from '../lib/tiktok-fastpath.js'
@@ -90,38 +93,87 @@ test('target resolusi menu kualitas yang beda dari sumber wajib transcode', () =
   assert.equal(decideTikTokOutput(waSafe, 720).mode, 'remux')
 })
 
-test('kandidat pertama >=720p WA-aman langsung diterima', () => {
-  assert.equal(shouldAcceptTikTokCandidate(waSafe, { hasMoreCandidates: true }), true)
-  assert.equal(shouldAcceptTikTokCandidate(
-    { ...waSafe, width: 1080, height: 1920 },
-    { hasMoreCandidates: true }
+test('ranking: 1080p bitrate rendah mengalahkan 720p bitrate tinggi', () => {
+  const hd1080 = { ...waSafe, width: 1080, height: 1920, bitRate: 1500000 }
+  const hd720 = { ...waSafe, bitRate: 8000000 }
+  assert.ok(compareTikTokSources(hd1080, hd720) > 0)
+  assert.ok(compareTikTokSources(hd720, hd1080) < 0)
+})
+
+test('ranking: resolusi sama, bitrate lebih tinggi menang', () => {
+  const high = { ...waSafe, width: 1080, height: 1920, bitRate: 6000000 }
+  const low = { ...waSafe, width: 1080, height: 1920, bitRate: 2500000 }
+  assert.ok(compareTikTokSources(high, low) > 0)
+})
+
+test('ranking: WA-aman mengalahkan transcode penuh pada resolusi sama', () => {
+  const safe = { ...waSafe, width: 1080, height: 1920, bitRate: 2000000 }
+  const hevc = { ...waSafe, width: 1080, height: 1920, codec: 'hevc', bitRate: 9000000 }
+  assert.equal(rankTikTokSource(safe).waSafe, true)
+  assert.equal(rankTikTokSource(hevc).waSafe, false)
+  assert.ok(compareTikTokSources(safe, hevc) > 0)
+  // Tapi resolusi lebih tinggi tetap menang walau harus transcode.
+  const hevc1080 = { ...hevc }
+  const safe720 = { ...waSafe, bitRate: 9000000 }
+  assert.ok(compareTikTokSources(hevc1080, safe720) > 0)
+})
+
+test('ranking: fps di-cap 60 lalu ukuran file jadi penentu akhir', () => {
+  const fps60 = { ...waSafe, fps: 60, bitRate: 3000000 }
+  const fps120 = { ...waSafe, fps: 120, bitRate: 3000000 }
+  // 120fps wajib transcode (tidak WA-aman) sehingga kalah dari 60fps aman.
+  assert.ok(compareTikTokSources(fps60, fps120) > 0)
+  const bigger = { sourceInfo: { ...waSafe, bitRate: 3000000 }, fileSize: 20000000 }
+  const smaller = { sourceInfo: { ...waSafe, bitRate: 3000000 }, fileSize: 10000000 }
+  assert.ok(compareTikTokSources(bigger, smaller) > 0)
+})
+
+test('ranking: watermark selalu kalah dari sumber bersih lebih kecil', () => {
+  const clean720 = { sourceInfo: { ...waSafe }, label: 'Standard' }
+  const watermark1080 = {
+    sourceInfo: { ...waSafe, width: 1080, height: 1920, bitRate: 9000000 },
+    label: 'HD watermark'
+  }
+  assert.ok(compareTikTokSources(clean720, watermark1080) > 0)
+  assert.ok(compareTikTokSources(watermark1080, clean720) < 0)
+  assert.equal(rankTikTokSource(watermark1080).watermark, true)
+})
+
+test('ranking: bitrate diperkirakan dari ukuran file/durasi bila ffprobe kosong', () => {
+  const rank = rankTikTokSource({
+    sourceInfo: { ...waSafe, duration: 10 },
+    fileSize: 5000000
+  })
+  assert.equal(rank.bitRate, 4000000)
+  assert.equal(rank.pixels, 720 * 1280)
+  assert.equal(rank.shortSide, 720)
+})
+
+test('plafon kualitas: >=1080p sisi pendek + bitrate sehat', () => {
+  assert.equal(isTikTokQualityCeiling(
+    { ...waSafe, width: 1080, height: 1920, bitRate: 3000000 }
   ), true)
+  assert.equal(isTikTokQualityCeiling(
+    { ...waSafe, width: 1080, height: 1920, bitRate: 500000 }
+  ), false, 'bitrate kurus bukan plafon, provider lain layak diburu')
+  assert.equal(isTikTokQualityCeiling(
+    { ...waSafe, bitRate: 9000000 }
+  ), false, '720p bukan plafon berapa pun bitrate-nya')
 })
 
-test('kandidat <720p tidak langsung diterima bila masih ada kandidat lain', () => {
-  assert.equal(shouldAcceptTikTokCandidate(
-    { ...waSafe, width: 576, height: 1024 },
-    { hasMoreCandidates: true }
-  ), false)
-})
-
-test('kandidat >=720p tapi wajib transcode memberi kesempatan kandidat berikutnya', () => {
-  assert.equal(shouldAcceptTikTokCandidate(
-    { ...waSafe, codec: 'hevc' },
-    { hasMoreCandidates: true }
-  ), false)
-  assert.equal(shouldAcceptTikTokCandidate(
-    { ...waSafe, codec: 'hevc' },
-    { hasMoreCandidates: false }
-  ), true)
-})
-
-test('target kualitas eksplisit diterima bila sisi pendek memenuhi', () => {
-  assert.equal(shouldAcceptTikTokCandidate(waSafe, { targetResolution: 480 }), true)
-  assert.equal(shouldAcceptTikTokCandidate(
-    { ...waSafe, width: 360, height: 640 },
-    { targetResolution: 480 }
-  ), false)
+test('metadata provider: hanya berpotensi menang bila piksel lebih besar atau bitrate >1,5x', () => {
+  const best1080 = { ...waSafe, width: 1080, height: 1920, bitRate: 3000000 }
+  assert.equal(couldTikTokMetadataBeatSource(best1080,
+    { width: 1440, height: 2560, bitRate: 2000000 }), true, 'resolusi di atas plafon')
+  assert.equal(couldTikTokMetadataBeatSource(best1080,
+    { width: 1080, height: 1920, bitRate: 5000000 }), true, 'bitrate >1,5x')
+  assert.equal(couldTikTokMetadataBeatSource(best1080,
+    { width: 1080, height: 1920, bitRate: 4000000 }), false, 'bitrate hanya sedikit lebih tinggi')
+  assert.equal(couldTikTokMetadataBeatSource(best1080,
+    { width: 720, height: 1280, bitRate: 9000000 }), false)
+  assert.equal(couldTikTokMetadataBeatSource(best1080, {}), false, 'metadata kosong')
+  assert.equal(couldTikTokMetadataBeatSource(null,
+    { width: 720, height: 1280 }), true, 'belum ada hasil')
 })
 
 test('urutan kandidat: HD dulu, watermark terakhir, URL tidak valid dibuang', () => {

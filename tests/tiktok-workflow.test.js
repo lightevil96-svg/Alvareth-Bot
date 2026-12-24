@@ -67,6 +67,27 @@ test('TikTok plugin registers photo actions, slideshow, and FFmpeg quality rende
   assert.match(plugin, /Render ulang MP4/)
 })
 
+test('TikTok default berburu kualitas tertinggi tanpa render pembanding', async () => {
+  const plugin = await readFile(new URL('../plugins/downloader/tiktok.js', import.meta.url), 'utf8')
+  const prepare = plugin
+    .split('async function prepareBestTikTokVideo')[1]
+    .split('function getTikTokFallbackSourceUrl')[0]
+  // Semua kandidat TikWM di-probe paralel terbatas 2 dan di-ranking;
+  // tidak ada lagi berhenti di kandidat pertama >=720p.
+  assert.match(prepare, /Promise\.allSettled\(chunk\.map/)
+  assert.match(prepare, /start \+= 2/)
+  assert.match(prepare, /compareTikTokSources\(entry, bestSource\)/)
+  assert.doesNotMatch(prepare, /shouldAcceptTikTokCandidate/)
+  assert.match(prepare, /Membandingkan kualitas tertinggi/)
+  // Provider lain berbasis metadata + shortcut plafon 1080p, budget 150 dtk.
+  assert.match(prepare, /couldTikTokMetadataBeatSource\(bestSource, candidate\.metadata\)/)
+  assert.match(prepare, /getYtDlpMediaMetadata\(sourceUrl/)
+  assert.match(prepare, /isTikTokQualityCeiling\(bestSource\)/)
+  assert.match(plugin, /PROVIDER_HUNT_BUDGET_MS = 150 \* 1000/)
+  // Render/remux hanya sekali pada pemenang.
+  assert.equal((prepare.match(/normalizeVideoToMp4\(/g) || []).length, 1)
+})
+
 test('TikTok photo parser extracts original Live Photo motion clips in image order', () => {
   const liveVideo = 'https://cdn.example/live-photo-1.mp4'
   const images = [
