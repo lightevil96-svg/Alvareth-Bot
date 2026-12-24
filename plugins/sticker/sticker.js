@@ -1,4 +1,10 @@
-import { getQuotedStanzaId, resolveQuotedMediaInfo, downloadQuotedMedia } from '../../lib/simple.js'
+import {
+  getQuotedStanzaId,
+  resolveQuotedMediaInfo,
+  downloadQuotedMedia,
+  getDirectMediaInfo,
+  downloadDirectMedia
+} from '../../lib/simple.js'
 import { createStickerFromBuffer, stickerLimits } from './sticker-engine.js'
 import { planStickerVideo } from '../../lib/sticker-duration.js'
 
@@ -34,22 +40,32 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 's' }) =>
     const safeGet = (getter, fallback = '') => {
       try { return getter() ?? fallback } catch { return fallback }
     }
-    const directType = String(safeGet(() => m.mediaType) || safeGet(() => m.mtype))
+    // Caption media dibaca dari payload mentah (getDirectMediaInfo):
+    // serializer bisa kehilangan node/mimetype untuk pesan sendiri
+    // (deviceSentMessage), sama seperti kegagalan .sa caption video.
+    const directInfo = safeGet(() => getDirectMediaInfo(m), null)
+    const directType = String(directInfo?.type || safeGet(() => m.mediaType) || safeGet(() => m.mtype))
     mediaType = String(
       quotedInfo?.type ||
+      // Caption media tanpa media reply: tipe direct menang atas tipe
+      // pesan yang dibalas (mis. video caption .sa/.s membalas teks).
+      (!quotedInfo && directInfo ? directType : '') ||
       safeGet(() => q?.mediaType) ||
       safeGet(() => q?.mtype) ||
       directType
     )
     const mediaNode = quotedInfo?.media ||
+      (!quotedInfo && directInfo ? directInfo.media : null) ||
       safeGet(() => q?.msg, null) ||
       q ||
+      directInfo?.media ||
       safeGet(() => m.msg, null) ||
       m
     mime = String(
       quotedInfo?.mime ||
       safeGet(() => mediaNode?.mimetype) ||
       safeGet(() => q?.mimetype) ||
+      directInfo?.mime ||
       safeGet(() => m.mimetype) ||
       (/^imageMessage$/i.test(mediaType) ? 'image' : '') ||
       (/^(video|ptv)Message$/i.test(mediaType) ? 'video' : '')
@@ -66,7 +82,8 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 's' }) =>
       stanzaId: stanzaId ? 'ada' : 'tidak ada',
       mediaType: mediaType || null,
       mime: mime || null,
-      quotedInfo: Boolean(quotedInfo)
+      quotedInfo: Boolean(quotedInfo),
+      directSource: directInfo?.source || null
     }))
 
     if (!isImage && !isVideo) {
@@ -103,12 +120,14 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 's' }) =>
           console.warn('[STICKER] Fallback q.download gagal:', error?.message || error)
         }
       }
-    } else if (typeof m.download === 'function') {
-      buffer = await m.download()
+    }
+    if (!buffer && directInfo) {
+      // Caption media: node raw/cache/refresh, bukan hanya m.download().
+      buffer = await downloadDirectMedia(m, conn)
     }
 
     if (!buffer || !(Buffer.isBuffer(buffer) || buffer instanceof Uint8Array) || !buffer.length) {
-      throw new Error('Media tidak berhasil diunduh dari WhatsApp. Kirim ulang foto/video lalu reply dengan command ' + usedPrefix + command + '.')
+      throw new Error('Media tidak berhasil diunduh dari WhatsApp (media mungkin kedaluwarsa atau tidak bisa diakses). Kirim ulang foto/videonya — caption ' + usedPrefix + command + ' tetap didukung, atau balas media baru itu dengan ' + usedPrefix + command + '.')
     }
 
     inputBytes = buffer.length

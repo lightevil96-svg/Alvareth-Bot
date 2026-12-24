@@ -1,4 +1,10 @@
-import { getQuotedStanzaId, resolveQuotedMediaInfo, downloadQuotedMedia } from '../../lib/simple.js'
+import {
+  getQuotedStanzaId,
+  resolveQuotedMediaInfo,
+  downloadQuotedMedia,
+  getDirectMediaInfo,
+  downloadDirectMedia
+} from '../../lib/simple.js'
 import { createStickerFromBuffer, stickerLimits } from './sticker-engine.js'
 import {
   classifyStickerAudioSource,
@@ -65,9 +71,15 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 'sa' }) =
     const safeGet = (getter, fallback = '') => {
       try { return getter() ?? fallback } catch { return fallback }
     }
-    const directType = String(safeGet(() => m.mediaType) || safeGet(() => m.mtype))
-    const directNode = safeGet(() => m.msg, null) || m
+    // Caption media (video dikirim dengan caption .sa) dibaca dari payload
+    // mentah: serializer bisa kehilangan mimetype/node untuk pesan sendiri
+    // (deviceSentMessage), yang dulu membuat directMime null dan unduhan
+    // langsung gagal padahal videonya ada.
+    const directInfo = safeGet(() => getDirectMediaInfo(m), null)
+    const directType = String(directInfo?.type || safeGet(() => m.mediaType) || safeGet(() => m.mtype))
+    const directNode = directInfo?.media || safeGet(() => m.msg, null) || m
     const directMime = String(
+      directInfo?.mime ||
       safeGet(() => m.mimetype) ||
       safeGet(() => directNode?.mimetype) || ''
     ).toLowerCase()
@@ -94,6 +106,7 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 'sa' }) =
       directType: directType || null,
       quotedType: quotedType || null,
       directMime: directMime || null,
+      directSource: directInfo?.source || null,
       quotedMime: quotedMime || null
     }))
 
@@ -109,12 +122,10 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 'sa' }) =
     }
 
     const downloadDirect = async () => {
-      if (typeof m.download === 'function') {
-        try { return await m.download() } catch (error) {
-          console.warn('[STICKER-AUDIO] Download media langsung gagal:', error?.message || error)
-        }
+      try { return await downloadDirectMedia(m, conn) } catch (error) {
+        console.warn('[STICKER-AUDIO] Download media langsung gagal:', error?.message || error)
+        return null
       }
-      return null
     }
     const downloadQuoted = async () => {
       const buffer = await downloadQuotedMedia(m, conn)
@@ -172,15 +183,16 @@ let handler = async (m, { conn, args = [], usedPrefix = '.', command = 'sa' }) =
     }
 
     if (kind === 'video' && !videoBuffer) {
-      throw new Error('Video tidak berhasil diunduh dari WhatsApp. Kirim ulang video lalu reply dengan command ' + usedPrefix + command + '.')
+      throw new Error('Video tidak berhasil diunduh dari WhatsApp (media mungkin kedaluwarsa atau tidak bisa diakses). Kirim ulang videonya — caption ' + usedPrefix + command + ' tetap didukung, atau balas video baru itu dengan ' + usedPrefix + command + '.')
     }
     if (kind === 'image+audio' && (!imageBuffer || !audioBuffer)) {
       throw new Error(
-        !imageBuffer && !audioBuffer
-          ? 'Gambar dan audio tidak berhasil diunduh dari WhatsApp.'
+        (!imageBuffer && !audioBuffer
+          ? 'Gambar dan audio tidak berhasil diunduh dari WhatsApp'
           : !imageBuffer
-            ? 'Gambar tidak berhasil diunduh dari WhatsApp.'
-            : 'Audio tidak berhasil diunduh dari WhatsApp.'
+            ? 'Gambar tidak berhasil diunduh dari WhatsApp'
+            : 'Audio tidak berhasil diunduh dari WhatsApp') +
+        ' (media mungkin kedaluwarsa atau tidak bisa diakses). Kirim ulang medianya — caption ' + usedPrefix + command + ' tetap didukung.'
       )
     }
 
